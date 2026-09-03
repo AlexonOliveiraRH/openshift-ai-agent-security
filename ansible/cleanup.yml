@@ -1,0 +1,140 @@
+---
+- name: Cleanup Agent Security Demo from OpenShift
+  hosts: localhost
+  gather_facts: false
+
+  pre_tasks:
+    - name: Verify oc CLI is available
+      ansible.builtin.command: oc whoami
+      changed_when: false
+
+  tasks:
+    - name: Remove PersesDashboard
+      kubernetes.core.k8s:
+        api_version: perses.dev/v1alpha2
+        kind: PersesDashboard
+        name: agent-security
+        namespace: "{{ ns_agent_demo }}"
+        state: absent
+      ignore_errors: true
+
+    - name: Remove PersesGlobalDatasource
+      kubernetes.core.k8s:
+        api_version: perses.dev/v1alpha2
+        kind: PersesGlobalDatasource
+        name: thanos-querier-global-datasource
+        state: absent
+      ignore_errors: true
+
+    - name: Remove UIPlugin
+      kubernetes.core.k8s:
+        api_version: observability.openshift.io/v1alpha1
+        kind: UIPlugin
+        name: monitoring
+        state: absent
+      ignore_errors: true
+
+    - name: Remove PrometheusRule
+      kubernetes.core.k8s:
+        api_version: monitoring.coreos.com/v1
+        kind: PrometheusRule
+        name: agent-security-alerts
+        namespace: "{{ ns_agent_demo }}"
+        state: absent
+      ignore_errors: true
+
+    - name: Remove ServiceMonitor
+      kubernetes.core.k8s:
+        api_version: monitoring.coreos.com/v1
+        kind: ServiceMonitor
+        name: otel-collector-monitor
+        namespace: "{{ ns_agent_demo }}"
+        state: absent
+      ignore_errors: true
+
+    - name: Remove OpenTelemetryCollector
+      kubernetes.core.k8s:
+        api_version: opentelemetry.io/v1beta1
+        kind: OpenTelemetryCollector
+        name: otel-collector
+        namespace: "{{ ns_agent_demo }}"
+        state: absent
+      ignore_errors: true
+
+    - name: Uninstall MCP Server Helm release
+      kubernetes.core.helm:
+        name: mcp-server
+        release_namespace: "{{ ns_mcp_server }}"
+        state: absent
+      ignore_errors: true
+
+    - name: Remove MCP Server route
+      kubernetes.core.k8s:
+        api_version: route.openshift.io/v1
+        kind: Route
+        name: mcp-server
+        namespace: "{{ ns_mcp_server }}"
+        state: absent
+      ignore_errors: true
+
+    - name: Remove Target API resources
+      kubernetes.core.k8s:
+        kind: "{{ item.kind }}"
+        api_version: "{{ item.api_version | default('v1') }}"
+        name: "{{ item.name }}"
+        namespace: "{{ ns_agent_demo }}"
+        state: absent
+      loop:
+        - { kind: Route, api_version: route.openshift.io/v1, name: target-api-unsecured }
+        - { kind: Route, api_version: route.openshift.io/v1, name: target-api-secured }
+        - { kind: Service, name: target-api-unsecured }
+        - { kind: Service, name: target-api-secured }
+        - { kind: Deployment, api_version: apps/v1, name: target-api-unsecured }
+        - { kind: Deployment, api_version: apps/v1, name: target-api-secured }
+        - { kind: ConfigMap, name: target-api-code }
+      ignore_errors: true
+
+    - name: Remove LLM Server resources
+      kubernetes.core.k8s:
+        kind: "{{ item.kind }}"
+        api_version: "{{ item.api_version | default('v1') }}"
+        name: "{{ item.name }}"
+        namespace: "{{ ns_llm_serving }}"
+        state: absent
+      loop:
+        - { kind: Route, api_version: route.openshift.io/v1, name: llm-server }
+        - { kind: Service, name: llm-server }
+        - { kind: Deployment, api_version: apps/v1, name: llm-server }
+        - { kind: PersistentVolumeClaim, name: llm-models }
+        - { kind: Secret, name: hf-token }
+      ignore_errors: true
+
+    - name: Remove Keycloak CR
+      kubernetes.core.k8s:
+        api_version: k8s.keycloak.org/v2beta1
+        kind: Keycloak
+        name: keycloak
+        namespace: "{{ ns_keycloak }}"
+        state: absent
+      ignore_errors: true
+
+    - name: Remove application namespaces
+      kubernetes.core.k8s:
+        kind: Namespace
+        name: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ ns_agent_demo }}"
+        - "{{ ns_llm_serving }}"
+        - "{{ ns_mcp_server }}"
+      ignore_errors: true
+
+    - name: Note about keycloak namespace
+      ansible.builtin.debug:
+        msg: >-
+          Keycloak namespace '{{ ns_keycloak }}' was kept (operator may be installed there).
+          To remove it: oc delete ns {{ ns_keycloak }}
+
+    - name: Cleanup complete
+      ansible.builtin.debug:
+        msg: "Cleanup complete. All demo resources have been removed."

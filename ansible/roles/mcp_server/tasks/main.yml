@@ -1,0 +1,43 @@
+---
+- name: Deploy MCP Server via Helm
+  kubernetes.core.helm:
+    name: mcp-server
+    chart_ref: "{{ mcp_server_chart }}"
+    chart_version: "{{ mcp_server_chart_version | default(omit) }}"
+    release_namespace: "{{ ns_mcp_server }}"
+    values_files:
+      - "{{ playbook_dir }}/../manifests/05-mcp-server-values.yaml"
+    wait: true
+    wait_timeout: "{{ wait_timeout }}"
+
+- name: Get MCP Server service name
+  kubernetes.core.k8s_info:
+    kind: Service
+    namespace: "{{ ns_mcp_server }}"
+    label_selectors:
+      - "app.kubernetes.io/name=kubernetes-mcp-server"
+  register: mcp_svc_result
+
+- name: Set MCP service name fact
+  ansible.builtin.set_fact:
+    mcp_svc_name: "{{ mcp_svc_result.resources[0].metadata.name }}"
+  when: mcp_svc_result.resources | length > 0
+
+- name: Create MCP Server Route
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: route.openshift.io/v1
+      kind: Route
+      metadata:
+        name: mcp-server
+        namespace: "{{ ns_mcp_server }}"
+      spec:
+        to:
+          kind: Service
+          name: "{{ mcp_svc_name }}"
+        port:
+          targetPort: 8080
+        tls:
+          termination: edge
+          insecureEdgeTerminationPolicy: Redirect

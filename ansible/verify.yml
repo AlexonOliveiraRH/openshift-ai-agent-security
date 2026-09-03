@@ -1,0 +1,181 @@
+---
+- name: Verify Agent Security Demo Environment
+  hosts: localhost
+  gather_facts: false
+
+  pre_tasks:
+    - name: Auto-detect cluster domain
+      kubernetes.core.k8s_info:
+        api_version: config.openshift.io/v1
+        kind: Ingress
+        name: cluster
+      register: ingress_config
+      when: cluster_domain | length == 0
+
+    - name: Set cluster_domain fact
+      ansible.builtin.set_fact:
+        cluster_domain: "{{ ingress_config.resources[0].spec.domain }}"
+      when: cluster_domain | length == 0
+
+  tasks:
+    - name: Check namespaces exist
+      kubernetes.core.k8s_info:
+        kind: Namespace
+        name: "{{ item }}"
+      register: ns_check
+      loop:
+        - "{{ ns_keycloak }}"
+        - "{{ ns_agent_demo }}"
+        - "{{ ns_llm_serving }}"
+        - "{{ ns_mcp_server }}"
+      failed_when: ns_check.resources | length == 0
+
+    - name: Check Keycloak pod is running
+      kubernetes.core.k8s_info:
+        kind: Pod
+        namespace: "{{ ns_keycloak }}"
+        label_selectors:
+          - "app.kubernetes.io/name=keycloak"
+        field_selectors:
+          - "status.phase=Running"
+      register: kc_pod
+      failed_when: kc_pod.resources | length == 0
+
+    - name: Check Target API pods are running
+      kubernetes.core.k8s_info:
+        kind: Pod
+        namespace: "{{ ns_agent_demo }}"
+        label_selectors:
+          - "app={{ item }}"
+        field_selectors:
+          - "status.phase=Running"
+      register: api_pods
+      loop:
+        - target-api-unsecured
+        - target-api-secured
+      failed_when: api_pods.resources | length == 0
+
+    - name: Check LLM server pod is running
+      kubernetes.core.k8s_info:
+        kind: Pod
+        namespace: "{{ ns_llm_serving }}"
+        label_selectors:
+          - "app=llm-server"
+        field_selectors:
+          - "status.phase=Running"
+      register: llm_pod
+      failed_when: llm_pod.resources | length == 0
+
+    - name: Check MCP server pod exists
+      kubernetes.core.k8s_info:
+        kind: Pod
+        namespace: "{{ ns_mcp_server }}"
+      register: mcp_pod
+      failed_when: mcp_pod.resources | length == 0
+
+    - name: Check OTel Collector pod
+      kubernetes.core.k8s_info:
+        kind: Pod
+        namespace: "{{ ns_agent_demo }}"
+        label_selectors:
+          - "app.kubernetes.io/name=otel-collector-collector"
+      register: otel_pod
+      failed_when: otel_pod.resources | length == 0
+
+    - name: Check routes exist
+      kubernetes.core.k8s_info:
+        api_version: route.openshift.io/v1
+        kind: Route
+        name: "{{ item.name }}"
+        namespace: "{{ item.namespace }}"
+      register: route_check
+      loop:
+        - { name: keycloak, namespace: "{{ ns_keycloak }}" }
+        - { name: target-api-unsecured, namespace: "{{ ns_agent_demo }}" }
+        - { name: target-api-secured, namespace: "{{ ns_agent_demo }}" }
+        - { name: llm-server, namespace: "{{ ns_llm_serving }}" }
+        - { name: mcp-server, namespace: "{{ ns_mcp_server }}" }
+      failed_when: route_check.resources | length == 0
+      ignore_errors: true
+
+    - name: Check Keycloak agents realm
+      ansible.builtin.uri:
+        url: "https://keycloak-keycloak.{{ cluster_domain }}/realms/{{ keycloak_realm }}"
+        validate_certs: "{{ validate_certs }}"
+        return_content: true
+      register: realm_check
+      failed_when: realm_check.json.realm != keycloak_realm
+
+    - name: Check Target API health (unsecured)
+      ansible.builtin.uri:
+        url: "https://target-api-unsecured-agent-demo.{{ cluster_domain }}/health"
+        validate_certs: "{{ validate_certs }}"
+        return_content: true
+      register: unsecured_health
+      failed_when: unsecured_health.json.status != 'healthy'
+
+    - name: Check Target API health (secured)
+      ansible.builtin.uri:
+        url: "https://target-api-secured-agent-demo.{{ cluster_domain }}/health"
+        validate_certs: "{{ validate_certs }}"
+        return_content: true
+      register: secured_health
+      failed_when: secured_health.json.status != 'healthy'
+
+    - name: Check ServiceMonitor exists
+      kubernetes.core.k8s_info:
+        api_version: monitoring.coreos.com/v1
+        kind: ServiceMonitor
+        name: otel-collector-monitor
+        namespace: "{{ ns_agent_demo }}"
+      register: sm_check
+      failed_when: sm_check.resources | length == 0
+
+    - name: Check PrometheusRule exists
+      kubernetes.core.k8s_info:
+        api_version: monitoring.coreos.com/v1
+        kind: PrometheusRule
+        name: agent-security-alerts
+        namespace: "{{ ns_agent_demo }}"
+      register: pr_check
+      failed_when: pr_check.resources | length == 0
+
+    - name: Check UIPlugin monitoring is available
+      kubernetes.core.k8s_info:
+        api_version: observability.openshift.io/v1alpha1
+        kind: UIPlugin
+        name: monitoring
+      register: uiplugin_check
+      failed_when: >-
+        uiplugin_check.resources | length == 0 or
+        uiplugin_check.resources[0].status.conditions |
+          selectattr('type', 'equalto', 'Available') |
+          selectattr('status', 'equalto', 'True') | list | length == 0
+
+    - name: Check Perses server is running
+      kubernetes.core.k8s_info:
+        kind: Pod
+        namespace: openshift-operators
+        label_selectors:
+          - "app.kubernetes.io/name=perses"
+        field_selectors:
+          - "status.phase=Running"
+      register: perses_pod
+      failed_when: perses_pod.resources | length == 0
+
+    - name: Check PersesDashboard is available
+      kubernetes.core.k8s_info:
+        api_version: perses.dev/v1alpha2
+        kind: PersesDashboard
+        name: agent-security
+        namespace: "{{ ns_agent_demo }}"
+      register: dashboard_check
+      failed_when: >-
+        dashboard_check.resources | length == 0 or
+        dashboard_check.resources[0].status.conditions |
+          selectattr('type', 'equalto', 'Available') |
+          selectattr('status', 'equalto', 'True') | list | length == 0
+
+    - name: Verification summary
+      ansible.builtin.debug:
+        msg: "All checks passed! Demo environment is ready."

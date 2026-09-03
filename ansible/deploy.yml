@@ -1,0 +1,64 @@
+---
+- name: Deploy Agent Security Demo on OpenShift
+  hosts: localhost
+  gather_facts: false
+
+  pre_tasks:
+    - name: Verify oc CLI is available
+      ansible.builtin.command: oc whoami
+      changed_when: false
+
+    - name: Auto-detect cluster domain
+      kubernetes.core.k8s_info:
+        api_version: config.openshift.io/v1
+        kind: Ingress
+        name: cluster
+      register: ingress_config
+      when: cluster_domain | length == 0
+
+    - name: Set cluster_domain fact
+      ansible.builtin.set_fact:
+        cluster_domain: "{{ ingress_config.resources[0].spec.domain }}"
+      when: cluster_domain | length == 0
+
+    - name: Display cluster domain
+      ansible.builtin.debug:
+        msg: "Cluster domain: {{ cluster_domain }}"
+
+  roles:
+    - role: namespaces
+      tags: [namespaces]
+    - role: keycloak
+      tags: [keycloak]
+    - role: keycloak_realm
+      tags: [keycloak, realm]
+    - role: target_api
+      tags: [target-api]
+    - role: llm_server
+      tags: [llm]
+    - role: mcp_server
+      tags: [mcp]
+    - role: monitoring
+      tags: [monitoring]
+
+  post_tasks:
+    - name: Display summary
+      ansible.builtin.debug:
+        msg: |
+          ==========================================
+            Deploy Complete!
+          ==========================================
+
+          Routes:
+            Keycloak:         https://keycloak-keycloak.{{ cluster_domain }}
+            Target (unsec):   https://target-api-unsecured-agent-demo.{{ cluster_domain }}
+            Target (secured): https://target-api-secured-agent-demo.{{ cluster_domain }}
+            LLM Server:       https://llm-server-llm-serving.{{ cluster_domain }}
+
+          Monitoring:
+            Observe > Metrics:            PromQL queries
+            Observe > Alerting:           PrometheusRule alerts
+            Observe > Dashboards (Perses): AI Agent Security Monitor
+
+          Verify: ansible-playbook verify.yml
+          Demo:   bash ../scripts/demo.sh

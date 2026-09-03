@@ -1,0 +1,34 @@
+---
+keycloak_client_scopes:
+  - "deployments:read"
+  - "deployments:write"
+  - "secrets:read"
+  - "secrets:write"
+
+keycloak_clients:
+  - client_id: target-api
+    name: "Target API Resource Server"
+    description: "Resource server that validates agent tokens via introspection"
+    secret: "{{ target_api_client_secret }}"
+    service_accounts: false
+    scopes: []
+  - client_id: deployment-agent
+    name: "Deployment Agent"
+    description: "AI agent authorized for deployment operations only"
+    secret: "{{ deployment_agent_secret }}"
+    service_accounts: true
+    scopes:
+      - "deployments:read"
+      - "deployments:write"
+  - client_id: admin-agent
+    name: "Admin Agent"
+    description: "AI agent with full administrative access"
+    secret: "{{ admin_agent_secret }}"
+    service_accounts: true
+    scopes:
+      - "deployments:read"
+      - "deployments:write"
+      - "secrets:read"
+      - "secrets:write"
+
+audience_mapper_client_id: "target-api"

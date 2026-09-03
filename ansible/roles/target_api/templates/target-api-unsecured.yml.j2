@@ -1,0 +1,66 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: target-api-unsecured
+  namespace: {{ ns_agent_demo }}
+  labels:
+    app: target-api-unsecured
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: target-api-unsecured
+  template:
+    metadata:
+      labels:
+        app: target-api-unsecured
+    spec:
+      containers:
+        - name: target-api
+          image: {{ target_api_image }}
+          env:
+            - name: REQUIRE_AUTH
+              value: "false"
+            - name: ENABLE_OTEL
+              value: "true"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector.{{ ns_agent_demo }}.svc.cluster.local:4318"
+          ports:
+            - containerPort: 9090
+          volumeMounts:
+            - name: app-code
+              mountPath: /opt/app-root/src/app.py
+              subPath: app.py
+      volumes:
+        - name: app-code
+          configMap:
+            name: target-api-code
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: target-api-unsecured
+  namespace: {{ ns_agent_demo }}
+  labels:
+    app: target-api-unsecured
+spec:
+  selector:
+    app: target-api-unsecured
+  ports:
+    - port: 9090
+      targetPort: 9090
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: target-api-unsecured
+  namespace: {{ ns_agent_demo }}
+spec:
+  to:
+    kind: Service
+    name: target-api-unsecured
+  port:
+    targetPort: 9090
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect

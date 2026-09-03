@@ -1,0 +1,76 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: target-api-secured
+  namespace: {{ ns_agent_demo }}
+  labels:
+    app: target-api-secured
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: target-api-secured
+  template:
+    metadata:
+      labels:
+        app: target-api-secured
+    spec:
+      containers:
+        - name: target-api
+          image: {{ target_api_image }}
+          env:
+            - name: REQUIRE_AUTH
+              value: "true"
+            - name: KEYCLOAK_URL
+              value: "http://keycloak-service.{{ ns_keycloak }}.svc.cluster.local:8080"
+            - name: KEYCLOAK_REALM
+              value: "{{ keycloak_realm }}"
+            - name: KEYCLOAK_CLIENT_ID
+              value: "target-api"
+            - name: KEYCLOAK_CLIENT_SECRET
+              value: "{{ target_api_client_secret }}"
+            - name: KEYCLOAK_FRONTEND_HOSTNAME
+              value: "{{ keycloak_hostname }}"
+            - name: ENABLE_OTEL
+              value: "true"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector.{{ ns_agent_demo }}.svc.cluster.local:4318"
+          ports:
+            - containerPort: 9090
+          volumeMounts:
+            - name: app-code
+              mountPath: /opt/app-root/src/app.py
+              subPath: app.py
+      volumes:
+        - name: app-code
+          configMap:
+            name: target-api-code
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: target-api-secured
+  namespace: {{ ns_agent_demo }}
+  labels:
+    app: target-api-secured
+spec:
+  selector:
+    app: target-api-secured
+  ports:
+    - port: 9090
+      targetPort: 9090
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: target-api-secured
+  namespace: {{ ns_agent_demo }}
+spec:
+  to:
+    kind: Service
+    name: target-api-secured
+  port:
+    targetPort: 9090
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect

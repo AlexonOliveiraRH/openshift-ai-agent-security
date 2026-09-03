@@ -1,0 +1,39 @@
+---
+- name: Deploy Target API ConfigMap
+  kubernetes.core.k8s:
+    state: present
+    template: target-api-configmap.yml.j2
+
+- name: Deploy Target API unsecured
+  kubernetes.core.k8s:
+    state: present
+    template: target-api-unsecured.yml.j2
+
+- name: Deploy Target API secured
+  kubernetes.core.k8s:
+    state: present
+    template: target-api-secured.yml.j2
+
+- name: Wait for unsecured deployment
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    name: target-api-unsecured
+    namespace: "{{ ns_agent_demo }}"
+    wait: true
+    wait_condition:
+      type: Available
+      status: "True"
+    wait_timeout: "{{ wait_timeout }}"
+
+- name: Wait for secured deployment
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    name: target-api-secured
+    namespace: "{{ ns_agent_demo }}"
+    wait: true
+    wait_condition:
+      type: Available
+      status: "True"
+    wait_timeout: "{{ wait_timeout }}"

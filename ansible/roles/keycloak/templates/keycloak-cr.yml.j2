@@ -1,0 +1,18 @@
+apiVersion: k8s.keycloak.org/v2beta1
+kind: Keycloak
+metadata:
+  name: keycloak
+  namespace: {{ ns_keycloak }}
+spec:
+  instances: 1
+  db:
+    vendor: h2
+  http:
+    httpEnabled: true
+  hostname:
+    hostname: {{ keycloak_hostname }}
+  proxy:
+    headers: xforwarded
+  additionalOptions:
+    - name: hostname-strict
+      value: "false"

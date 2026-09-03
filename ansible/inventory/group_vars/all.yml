@@ -1,0 +1,42 @@
+---
+# Cluster configuration
+# Set cluster_domain manually or leave empty to auto-detect from the cluster
+cluster_domain: ""
+
+# Namespaces
+ns_keycloak: keycloak
+ns_agent_demo: agent-demo
+ns_llm_serving: llm-serving
+ns_mcp_server: mcp-server
+
+# Keycloak
+keycloak_realm: agents
+keycloak_admin_user: ""
+keycloak_admin_pass: ""
+keycloak_hostname: ""
+
+# Client credentials
+target_api_client_secret: "target-api-secret"
+deployment_agent_secret: "deployment-agent-secret"
+admin_agent_secret: "admin-agent-secret"
+
+# Target API
+target_api_image: "quay.io/<your-registry>/target-api:latest"
+
+# LLM Server
+hf_token: "{{ lookup('env', 'HF_TOKEN') | default('', true) }}"
+llm_model_url: "https://huggingface.co/bartowski/granite-4.2-3b-GGUF/resolve/main/granite-4.2-3b-Q4_K_M.gguf"
+llm_model_filename: "granite-4.2-3b-instruct-Q4_K_M.gguf"
+
+# MCP Server
+mcp_server_chart: "oci://quay.io/redhat-ai-services/kubernetes-mcp-server-chart"
+mcp_server_chart_version: ""
+
+# Monitoring
+enable_user_workload_monitoring: true
+
+# TLS verification (disable for self-signed certs in demo environments)
+validate_certs: false
+
+# Timeouts (seconds)
+wait_timeout: 300

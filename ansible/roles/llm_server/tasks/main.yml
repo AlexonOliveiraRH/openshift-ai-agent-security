@@ -1,0 +1,46 @@
+---
+- name: Create HuggingFace token secret
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: hf-token
+        namespace: "{{ ns_llm_serving }}"
+      type: Opaque
+      data:
+        token: "{{ hf_token | b64encode }}"
+  when: hf_token | length > 0
+
+- name: Warn if HF_TOKEN is not set
+  ansible.builtin.debug:
+    msg: >-
+      HF_TOKEN is not set. The model download will fail without it.
+      Set it with: export HF_TOKEN=<your-token>
+  when: hf_token | length == 0
+
+- name: Apply LLM server manifest
+  kubernetes.core.k8s:
+    state: present
+    src: "{{ playbook_dir }}/../manifests/04-llm-server.yaml"
+
+- name: Wait for LLM server deployment
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    name: llm-server
+    namespace: "{{ ns_llm_serving }}"
+    wait: true
+    wait_condition:
+      type: Available
+      status: "True"
+    wait_timeout: "{{ wait_timeout }}"
+  register: _llm_deploy
+
+- name: Note about model download
+  ansible.builtin.debug:
+    msg: >-
+      LLM server is available. If this is the first run, the init container
+      downloads ~2.1 GB model file which may take 3-5 minutes.
+      Monitor with: oc logs -f deployment/llm-server -c download-model -n {{ ns_llm_serving }}

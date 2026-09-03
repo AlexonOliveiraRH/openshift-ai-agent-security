@@ -1,0 +1,73 @@
+---
+- name: Auto-detect cluster domain
+  kubernetes.core.k8s_info:
+    api_version: config.openshift.io/v1
+    kind: Ingress
+    name: cluster
+  register: ingress_config
+  when: cluster_domain | length == 0
+
+- name: Set cluster_domain fact
+  ansible.builtin.set_fact:
+    cluster_domain: "{{ ingress_config.resources[0].spec.domain }}"
+  when: cluster_domain | length == 0
+
+- name: Set keycloak_hostname fact
+  ansible.builtin.set_fact:
+    keycloak_hostname: "keycloak-keycloak.{{ cluster_domain }}"
+  when: keycloak_hostname | length == 0
+
+- name: Deploy Keycloak CR
+  kubernetes.core.k8s:
+    state: present
+    template: keycloak-cr.yml.j2
+
+- name: Wait for Keycloak pod to be ready
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Pod
+    namespace: "{{ ns_keycloak }}"
+    label_selectors:
+      - app=keycloak
+    wait: true
+    wait_condition:
+      type: Ready
+      status: "True"
+    wait_timeout: "{{ wait_timeout }}"
+  register: kc_pods
+  ignore_errors: true
+
+- name: Wait for Keycloak pod (alternate label)
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Pod
+    namespace: "{{ ns_keycloak }}"
+    label_selectors:
+      - app.kubernetes.io/name=keycloak
+    wait: true
+    wait_condition:
+      type: Ready
+      status: "True"
+    wait_timeout: "{{ wait_timeout }}"
+  when: kc_pods is failed or (kc_pods.resources | default([]) | length == 0)
+
+- name: Get Keycloak admin secret
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Secret
+    name: keycloak-initial-admin
+    namespace: "{{ ns_keycloak }}"
+  register: kc_admin_secret
+  when: keycloak_admin_user | length == 0 or keycloak_admin_pass | length == 0
+
+- name: Set Keycloak admin credentials from secret
+  ansible.builtin.set_fact:
+    keycloak_admin_user: "{{ kc_admin_secret.resources[0].data.username | b64decode }}"
+    keycloak_admin_pass: "{{ kc_admin_secret.resources[0].data.password | b64decode }}"
+  when:
+    - kc_admin_secret is not skipped
+    - kc_admin_secret.resources | length > 0
+
+- name: Set keycloak_url fact
+  ansible.builtin.set_fact:
+    keycloak_url: "https://{{ keycloak_hostname }}"

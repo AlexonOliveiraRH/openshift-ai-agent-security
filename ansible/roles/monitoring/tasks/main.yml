@@ -1,0 +1,66 @@
+---
+- name: Enable user workload monitoring
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: cluster-monitoring-config
+        namespace: openshift-monitoring
+      data:
+        config.yaml: |
+          enableUserWorkload: true
+  when: enable_user_workload_monitoring | bool
+
+- name: Apply monitoring manifest
+  kubernetes.core.k8s:
+    state: present
+    src: "{{ playbook_dir }}/../manifests/06-monitoring.yaml"
+
+- name: Wait for OTel Collector deployment
+  kubernetes.core.k8s_info:
+    kind: Deployment
+    namespace: "{{ ns_agent_demo }}"
+    label_selectors:
+      - "app.kubernetes.io/name=otel-collector-collector"
+    wait: true
+    wait_condition:
+      type: Available
+      status: "True"
+    wait_timeout: "{{ wait_timeout }}"
+
+- name: Wait for Perses server pod
+  kubernetes.core.k8s_info:
+    kind: Pod
+    namespace: openshift-operators
+    label_selectors:
+      - "app.kubernetes.io/name=perses"
+    wait: true
+    wait_condition:
+      type: Ready
+      status: "True"
+    wait_timeout: "{{ wait_timeout }}"
+
+- name: Verify UIPlugin is available
+  kubernetes.core.k8s_info:
+    api_version: observability.openshift.io/v1alpha1
+    kind: UIPlugin
+    name: monitoring
+    wait: true
+    wait_condition:
+      type: Available
+      status: "True"
+    wait_timeout: 120
+
+- name: Verify PersesDashboard is available
+  kubernetes.core.k8s_info:
+    api_version: perses.dev/v1alpha2
+    kind: PersesDashboard
+    name: agent-security
+    namespace: "{{ ns_agent_demo }}"
+    wait: true
+    wait_condition:
+      type: Available
+      status: "True"
+    wait_timeout: 120
