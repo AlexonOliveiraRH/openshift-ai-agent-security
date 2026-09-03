@@ -16,7 +16,7 @@ metadata:
 spec:
   instances: 1
   db:
-    vendor: h2
+    vendor: dev-file
   http:
     httpEnabled: true
   hostname:

@@ -3,7 +3,7 @@
   kubernetes.core.helm:
     name: mcp-server
     chart_ref: "{{ mcp_server_chart }}"
-    chart_version: "{{ mcp_server_chart_version | default(omit) }}"
+    chart_version: "{{ mcp_server_chart_version if mcp_server_chart_version | length > 0 else omit }}"
     release_namespace: "{{ ns_mcp_server }}"
     values_files:
       - "{{ playbook_dir }}/../manifests/05-mcp-server-values.yaml"

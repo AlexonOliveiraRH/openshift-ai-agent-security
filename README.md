@@ -114,7 +114,7 @@ External (from presenter laptop or debug pod):
 |---------|---------|---------|
 | Red Hat OpenShift | 4.22 | Container platform |
 | Red Hat build of Keycloak (RHBK) | 26.6 | Agent identity provider (OAuth2) |
-| Red Hat Kubernetes MCP Server | 0.0.65 | MCP tool server for K8s operations |
+| Red Hat Kubernetes MCP Server | 0.1.0 | MCP tool server for K8s operations |
 | Red Hat build of OpenTelemetry | 3.10 | Metrics collection (OTel Collector) |
 | Red Hat build of Perses (COO) | 1.5 | Dashboard visualization |
 | IBM Granite 4.2 3B | Q4_K_M | LLM for agent reasoning (via llama.cpp) |
@@ -221,8 +221,8 @@ oc apply -f manifests/04-llm-server.yaml -n llm-serving
 
 ```bash
 oc new-project mcp-server
-helm install mcp-server oci://ghcr.io/red-hat-k8s-mcp/charts/kubernetes-mcp-server \
-  --version 0.0.65 -n mcp-server \
+helm install mcp-server oci://ghcr.io/containers/charts/kubernetes-mcp-server \
+  --version 0.1.0 -n mcp-server \
   -f manifests/05-mcp-server-values.yaml
 ```
 

@@ -35,7 +35,7 @@
         kind: Pod
         namespace: "{{ ns_keycloak }}"
         label_selectors:
-          - "app.kubernetes.io/name=keycloak"
+          - "app=keycloak"
         field_selectors:
           - "status.phase=Running"
       register: kc_pod

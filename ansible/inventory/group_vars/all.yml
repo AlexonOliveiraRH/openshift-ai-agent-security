@@ -21,7 +21,7 @@ deployment_agent_secret: "deployment-agent-secret"
 admin_agent_secret: "admin-agent-secret"
 
 # Target API
-target_api_image: "quay.io/<your-registry>/target-api:latest"
+target_api_image: "quay.io/alexonoliveira/target-api:latest"
 
 # LLM Server
 hf_token: "{{ lookup('env', 'HF_TOKEN') | default('', true) }}"
@@ -29,8 +29,8 @@ llm_model_url: "https://huggingface.co/bartowski/granite-4.2-3b-GGUF/resolve/mai
 llm_model_filename: "granite-4.2-3b-instruct-Q4_K_M.gguf"
 
 # MCP Server
-mcp_server_chart: "oci://quay.io/redhat-ai-services/kubernetes-mcp-server-chart"
-mcp_server_chart_version: ""
+mcp_server_chart: "oci://ghcr.io/containers/charts/kubernetes-mcp-server"
+mcp_server_chart_version: "0.1.0"
 
 # Monitoring
 enable_user_workload_monitoring: true

@@ -93,9 +93,9 @@ log "  oc logs -f deployment/llm-server -c download-model -n llm-serving"
 
 # Step 6: Deploy MCP Server
 log "Step 6/7: Deploying Red Hat Kubernetes MCP Server..."
-helm install mcp-server oci://quay.io/redhat-ai-services/kubernetes-mcp-server-chart \
+helm install mcp-server oci://ghcr.io/containers/charts/kubernetes-mcp-server \
   -n mcp-server -f "$MANIFESTS_DIR/05-mcp-server-values.yaml" 2>/dev/null || \
-  helm upgrade mcp-server oci://quay.io/redhat-ai-services/kubernetes-mcp-server-chart \
+  helm upgrade mcp-server oci://ghcr.io/containers/charts/kubernetes-mcp-server \
   -n mcp-server -f "$MANIFESTS_DIR/05-mcp-server-values.yaml"
 
 MCP_SVC=$(oc get svc -n mcp-server -l app.kubernetes.io/name=kubernetes-mcp-server -o name 2>/dev/null | head -1)

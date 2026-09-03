@@ -313,8 +313,8 @@ The Red Hat Kubernetes MCP Server is deployed via Helm from the official chart.
 
 ```bash
 helm install mcp-server \
-  oci://ghcr.io/red-hat-k8s-mcp/charts/kubernetes-mcp-server \
-  --version 0.0.65 \
+  oci://ghcr.io/containers/charts/kubernetes-mcp-server \
+  --version 0.1.0 \
   -n mcp-server \
   -f manifests/05-mcp-server-values.yaml
 ```

@@ -49,8 +49,11 @@ spec:
                 exit 0
               fi
               echo "Downloading Granite 4.2 3B Instruct Q4_K_M..."
-              curl -L -f --retry 3 \
-                -H "Authorization: Bearer $(cat /secrets/token)" \
+              CURL_OPTS="-L -f --retry 3"
+              if [ -f /secrets/token ] && [ -s /secrets/token ]; then
+                CURL_OPTS="$CURL_OPTS -H \"Authorization: Bearer $(cat /secrets/token)\""
+              fi
+              eval curl $CURL_OPTS \
                 -o "$MODEL_PATH" \
                 "https://huggingface.co/bartowski/granite-4.2-3b-GGUF/resolve/main/granite-4.2-3b-Q4_K_M.gguf"
               ls -lh "$MODEL_PATH"
@@ -102,6 +105,7 @@ spec:
         - name: hf-token
           secret:
             secretName: hf-token
+            optional: true
 ---
 apiVersion: v1
 kind: Service
