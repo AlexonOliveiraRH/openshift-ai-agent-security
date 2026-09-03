@@ -1,0 +1,209 @@
+# Monitoring Stack for Agent Security Demo
+# Prerequisites:
+#   - Red Hat build of OpenTelemetry operator installed
+#   - Cluster Observability Operator (COO) 1.5 installed
+#   - OpenShift user workload monitoring enabled:
+#     oc apply -f - <<EOF
+#     apiVersion: v1
+#     kind: ConfigMap
+#     metadata:
+#       name: cluster-monitoring-config
+#       namespace: openshift-monitoring
+#     data:
+#       config.yaml: |
+#         enableUserWorkload: true
+#     EOF
+---
+# OpenTelemetry Collector - receives OTLP metrics from Target API
+apiVersion: opentelemetry.io/v1beta1
+kind: OpenTelemetryCollector
+metadata:
+  name: otel-collector
+  namespace: agent-demo
+spec:
+  mode: deployment
+  config:
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: 0.0.0.0:4318
+    exporters:
+      prometheus:
+        endpoint: 0.0.0.0:8889
+        resource_to_telemetry_conversion:
+          enabled: true
+    service:
+      pipelines:
+        metrics:
+          receivers: [otlp]
+          exporters: [prometheus]
+---
+# ServiceMonitor - Prometheus scrapes the OTel Collector's /metrics endpoint
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: otel-collector-monitor
+  namespace: agent-demo
+  labels:
+    app: otel-collector
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: otel-collector-collector
+  endpoints:
+    - port: monitoring
+      interval: 10s
+---
+# PersesDashboard - Agent Security Authorization Dashboard
+apiVersion: perses.dev/v1alpha2
+kind: PersesDashboard
+metadata:
+  name: agent-security
+  namespace: agent-demo
+  labels:
+    app: agent-security-dashboard
+spec:
+  display:
+    name: "Agent Security - Authorization Dashboard"
+  duration: 15m
+  refreshInterval: 10s
+  variables: []
+  layouts:
+    - kind: Grid
+      spec:
+        display:
+          title: "Overview"
+        items:
+          - x: 0
+            y: 0
+            width: 8
+            height: 4
+            content:
+              $ref: "#/spec/panels/auth_decisions"
+          - x: 8
+            y: 0
+            width: 4
+            height: 4
+            content:
+              $ref: "#/spec/panels/scope_violations"
+          - x: 12
+            y: 0
+            width: 4
+            height: 4
+            content:
+              $ref: "#/spec/panels/active_agents"
+          - x: 16
+            y: 0
+            width: 8
+            height: 4
+            content:
+              $ref: "#/spec/panels/services_reporting"
+    - kind: Grid
+      spec:
+        display:
+          title: "Trends"
+        items:
+          - x: 0
+            y: 0
+            width: 12
+            height: 6
+            content:
+              $ref: "#/spec/panels/auth_over_time"
+          - x: 12
+            y: 0
+            width: 12
+            height: 6
+            content:
+              $ref: "#/spec/panels/violations_over_time"
+  panels:
+    auth_decisions:
+      kind: Panel
+      spec:
+        display:
+          name: "Authorization Decisions"
+        plugin:
+          kind: StatChart
+          spec: {}
+        queries:
+          - kind: TimeSeriesQuery
+            spec:
+              plugin:
+                kind: PrometheusTimeSeriesQuery
+                spec:
+                  query: "sum by (decision) (agent_auth_requests_total)"
+    scope_violations:
+      kind: Panel
+      spec:
+        display:
+          name: "Scope Violations"
+        plugin:
+          kind: StatChart
+          spec: {}
+        queries:
+          - kind: TimeSeriesQuery
+            spec:
+              plugin:
+                kind: PrometheusTimeSeriesQuery
+                spec:
+                  query: "sum(agent_scope_violations_total) or vector(0)"
+    active_agents:
+      kind: Panel
+      spec:
+        display:
+          name: "Active Agents"
+        plugin:
+          kind: StatChart
+          spec: {}
+        queries:
+          - kind: TimeSeriesQuery
+            spec:
+              plugin:
+                kind: PrometheusTimeSeriesQuery
+                spec:
+                  query: "count(count by (client_id) (agent_auth_requests_total{client_id!='anonymous'})) or vector(0)"
+    services_reporting:
+      kind: Panel
+      spec:
+        display:
+          name: "Services Reporting"
+        plugin:
+          kind: StatChart
+          spec: {}
+        queries:
+          - kind: TimeSeriesQuery
+            spec:
+              plugin:
+                kind: PrometheusTimeSeriesQuery
+                spec:
+                  query: "count(count by (service_name) (agent_auth_requests_total)) or vector(0)"
+    auth_over_time:
+      kind: Panel
+      spec:
+        display:
+          name: "Authorization Decisions Over Time"
+        plugin:
+          kind: TimeSeriesChart
+          spec: {}
+        queries:
+          - kind: TimeSeriesQuery
+            spec:
+              plugin:
+                kind: PrometheusTimeSeriesQuery
+                spec:
+                  query: "sum by (decision) (increase(agent_auth_requests_total[1m]))"
+    violations_over_time:
+      kind: Panel
+      spec:
+        display:
+          name: "Scope Violations Over Time"
+        plugin:
+          kind: TimeSeriesChart
+          spec: {}
+        queries:
+          - kind: TimeSeriesQuery
+            spec:
+              plugin:
+                kind: PrometheusTimeSeriesQuery
+                spec:
+                  query: "sum by (client_id, detail) (increase(agent_scope_violations_total[1m]))"

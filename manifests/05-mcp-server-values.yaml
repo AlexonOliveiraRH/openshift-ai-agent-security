@@ -1,0 +1,18 @@
+# Helm values for Red Hat Kubernetes MCP Server v0.0.65
+# Install: helm install mcp-server oci://quay.io/redhat-ai-services/kubernetes-mcp-server-chart \
+#            -n mcp-server -f 05-mcp-server-values.yaml
+#
+# After install, create a Route:
+#   oc create route edge mcp-server \
+#     --service=mcp-server-kubernetes-mcp-server \
+#     --port=8080 -n mcp-server
+---
+replicaCount: 1
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 256Mi
+  requests:
+    cpu: 100m
+    memory: 128Mi

@@ -1,0 +1,134 @@
+# llama.cpp Server with IBM Granite 4.2 3B Instruct (Q4_K_M GGUF)
+# CPU inference on Intel Xeon Silver 4314 (AVX-512)
+#
+# Prerequisites:
+#   oc create secret generic hf-token -n llm-serving \
+#     --from-literal=token=$HF_TOKEN
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: llm-models
+  namespace: llm-serving
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-server
+  namespace: llm-serving
+  labels:
+    app: llm-server
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: llm-server
+  template:
+    metadata:
+      labels:
+        app: llm-server
+    spec:
+      initContainers:
+        - name: download-model
+          image: registry.access.redhat.com/ubi9:latest
+          command:
+            - /bin/bash
+            - -c
+            - |
+              MODEL_PATH="/models/granite-4.2-3b-instruct-Q4_K_M.gguf"
+              if [ -f "$MODEL_PATH" ]; then
+                echo "Model already downloaded at $MODEL_PATH"
+                exit 0
+              fi
+              echo "Downloading Granite 4.2 3B Instruct Q4_K_M..."
+              curl -L -f --retry 3 \
+                -H "Authorization: Bearer $(cat /secrets/token)" \
+                -o "$MODEL_PATH" \
+                "https://huggingface.co/bartowski/granite-4.2-3b-GGUF/resolve/main/granite-4.2-3b-Q4_K_M.gguf"
+              ls -lh "$MODEL_PATH"
+          volumeMounts:
+            - name: models
+              mountPath: /models
+            - name: hf-token
+              mountPath: /secrets
+              readOnly: true
+      containers:
+        - name: llama-cpp
+          image: ghcr.io/ggml-org/llama.cpp:server-b9994
+          args:
+            - --host
+            - "0.0.0.0"
+            - --port
+            - "8080"
+            - -m
+            - /models/granite-4.2-3b-instruct-Q4_K_M.gguf
+            - --ctx-size
+            - "4096"
+            - --threads
+            - "8"
+            - --n-predict
+            - "512"
+          ports:
+            - containerPort: 8080
+              name: http
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          resources:
+            requests:
+              memory: "4Gi"
+              cpu: "4"
+            limits:
+              memory: "6Gi"
+              cpu: "8"
+          volumeMounts:
+            - name: models
+              mountPath: /models
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: llm-models
+        - name: hf-token
+          secret:
+            secretName: hf-token
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-server
+  namespace: llm-serving
+  labels:
+    app: llm-server
+spec:
+  selector:
+    app: llm-server
+  ports:
+    - port: 8080
+      targetPort: 8080
+      name: http
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: llm-server
+  namespace: llm-serving
+spec:
+  to:
+    kind: Service
+    name: llm-server
+  port:
+    targetPort: 8080
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
