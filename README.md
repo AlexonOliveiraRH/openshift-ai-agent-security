@@ -139,7 +139,40 @@ oc whoami
 
 ---
 
-## Step-by-Step Setup
+## Quick Start with Ansible (Recommended)
+
+The entire lab can be deployed with a single command using Ansible. All roles
+use native Ansible modules (`kubernetes.core.k8s`, `kubernetes.core.helm`,
+`ansible.builtin.uri`) for full idempotency.
+
+```bash
+# 1. Install required Ansible collections
+cd ansible
+ansible-galaxy collection install -r requirements.yml
+
+# 2. Configure variables (edit as needed)
+vi inventory/group_vars/all.yml
+
+# 3. Deploy everything
+ansible-playbook deploy.yml -i inventory/hosts.yml
+
+# 4. Verify
+ansible-playbook verify.yml -i inventory/hosts.yml
+
+# 5. Cleanup when done
+ansible-playbook cleanup.yml -i inventory/hosts.yml
+```
+
+> **Note**: Before running, install 3 operators from OperatorHub:
+> **Red Hat build of Keycloak**, **Red Hat build of OpenTelemetry**, and
+> **Cluster Observability Operator (COO)**.
+
+For manual step-by-step setup or more details, see
+[docs/guide-setup.md](docs/guide-setup.md).
+
+---
+
+## Manual Step-by-Step Setup
 
 > For detailed instructions with verification steps, see
 > [docs/guide-setup.md](docs/guide-setup.md)
@@ -156,7 +189,6 @@ Install these operators from OperatorHub (Operator Lifecycle Manager):
 
 ```bash
 oc new-project keycloak
-# Apply Keycloak CR (see manifests/02-keycloak.yaml)
 oc apply -f manifests/02-keycloak.yaml -n keycloak
 oc wait --for=condition=Ready keycloak/keycloak -n keycloak --timeout=300s
 ```
@@ -164,12 +196,9 @@ oc wait --for=condition=Ready keycloak/keycloak -n keycloak --timeout=300s
 ### 3. Configure Keycloak Realm
 
 ```bash
-# Set environment variables for realm setup
 export KEYCLOAK_URL="https://$(oc get route keycloak -n keycloak -o jsonpath='{.spec.host}')"
 export ADMIN_USER="temp-admin"
 export ADMIN_PASS="$(oc get secret keycloak-initial-admin -n keycloak -o jsonpath='{.data.password}' | base64 -d)"
-
-# Run realm setup
 bash scripts/setup-realm.sh
 ```
 
@@ -184,11 +213,8 @@ oc apply -f manifests/03-target-api.yaml -n agent-demo
 
 ```bash
 oc new-project llm-serving
-# Create HuggingFace token secret
 oc create secret generic hf-token --from-literal=token=$HF_TOKEN -n llm-serving
 oc apply -f manifests/04-llm-server.yaml -n llm-serving
-# Wait for model download (~2.1 GB)
-oc logs -f deployment/llm-server -c init-model -n llm-serving
 ```
 
 ### 6. Deploy MCP Server
@@ -203,23 +229,13 @@ helm install mcp-server oci://ghcr.io/red-hat-k8s-mcp/charts/kubernetes-mcp-serv
 ### 7. Deploy Monitoring Stack
 
 ```bash
-# Enable user workload monitoring
-oc apply -f manifests/06-monitoring.yaml -n agent-demo
+oc apply -f manifests/06-monitoring.yaml
 ```
 
 ### 8. Verify All Components
 
 ```bash
-# Check all pods
-oc get pods -n keycloak
-oc get pods -n agent-demo
-oc get pods -n llm-serving
-oc get pods -n mcp-server
-
-# Check routes
-oc get routes -n keycloak
-oc get routes -n agent-demo
-oc get routes -n mcp-server
+bash scripts/verify.sh
 ```
 
 ---
@@ -227,17 +243,33 @@ oc get routes -n mcp-server
 ## Project Structure
 
 ```
-lab/
 ├── README.md                          # This file
+├── demo-quick-reference.md            # One-page demo cheat sheet
+├── ansible/                           # Ansible automation (recommended)
+│   ├── deploy.yml                     # Deploy all components
+│   ├── cleanup.yml                    # Remove all resources
+│   ├── verify.yml                     # Verify environment
+│   ├── requirements.yml               # Ansible Galaxy collections
+│   ├── inventory/
+│   │   ├── hosts.yml                  # Inventory (localhost)
+│   │   └── group_vars/all.yml         # All configurable variables
+│   └── roles/
+│       ├── namespaces/                # Create namespaces
+│       ├── keycloak/                  # Deploy RHBK (Keycloak CR)
+│       ├── keycloak_realm/            # Configure realm, clients, scopes
+│       ├── target_api/                # Deploy Target API (secured + unsecured)
+│       ├── llm_server/                # Deploy llama.cpp + Granite model
+│       ├── mcp_server/                # Deploy MCP Server (Helm)
+│       └── monitoring/                # Deploy OTel + Perses + alerts
 ├── manifests/
 │   ├── 01-namespaces.yaml             # Namespace definitions
 │   ├── 02-keycloak.yaml               # RHBK Keycloak CR
 │   ├── 03-target-api.yaml             # Target API deployments + routes
 │   ├── 04-llm-server.yaml             # llama.cpp + Granite 4.2 3B
 │   ├── 05-mcp-server-values.yaml      # Helm values for MCP Server
-│   └── 06-monitoring.yaml             # OTel Collector + ServiceMonitor + Perses
+│   └── 06-monitoring.yaml             # OTel + Perses + PrometheusRule
 ├── scripts/
-│   ├── setup-all.sh                   # Full automated setup
+│   ├── setup-all.sh                   # Full automated setup (bash)
 │   ├── setup-realm.sh                 # Keycloak realm configuration
 │   ├── demo.sh                        # Demo runner (all scenarios)
 │   ├── verify.sh                      # Verify all components
@@ -249,15 +281,11 @@ lab/
 ├── target-api/
 │   ├── app.py                         # Target API source code
 │   └── Containerfile                  # Container build file
-├── keycloak/
-│   ├── setup-realm.sh                 # Realm setup script (original)
-│   └── deployment.yaml                # Standalone Keycloak deployment (reference)
-├── monitoring/
-│   └── k8s-manifests.yaml             # Standalone monitoring stack (reference)
 └── docs/
     ├── guide-setup.md                 # Detailed setup guide
     ├── guide-demo.md                  # Demo execution guide
-    └── guide-troubleshooting.md       # Troubleshooting guide
+    ├── guide-troubleshooting.md       # Troubleshooting guide
+    └── images/                        # Screenshots and diagrams
 ```
 
 ---

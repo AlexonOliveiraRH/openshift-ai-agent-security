@@ -11,6 +11,61 @@ steps to confirm the component is working before proceeding.
 
 ---
 
+## Option A: Automated Setup with Ansible (Recommended)
+
+The entire lab can be deployed and torn down using Ansible playbooks.
+All roles use native Ansible modules (`kubernetes.core.k8s`, `kubernetes.core.helm`,
+`ansible.builtin.uri`) for idempotency - no shell/command calls.
+
+### Prerequisites
+
+```bash
+# Install required Ansible collections
+cd ansible
+ansible-galaxy collection install -r requirements.yml
+```
+
+### Configure Variables
+
+Edit `ansible/inventory/group_vars/all.yml` to set your environment:
+- `target_api_image`: your container image for the Target API
+- `hf_token`: HuggingFace token (or set `HF_TOKEN` env var)
+- `cluster_domain`: auto-detected if left empty
+
+### Deploy
+
+```bash
+ansible-playbook deploy.yml -i inventory/hosts.yml
+```
+
+To deploy specific components only:
+
+```bash
+# Deploy only monitoring
+ansible-playbook deploy.yml -i inventory/hosts.yml --tags monitoring
+
+# Deploy only Keycloak + realm
+ansible-playbook deploy.yml -i inventory/hosts.yml --tags keycloak
+```
+
+### Verify
+
+```bash
+ansible-playbook verify.yml -i inventory/hosts.yml
+```
+
+### Cleanup
+
+```bash
+ansible-playbook cleanup.yml -i inventory/hosts.yml
+```
+
+---
+
+## Option B: Manual Step-by-Step Setup
+
+Follow the steps below to deploy each component manually.
+
 ## Step 1: Create Namespaces
 
 ```bash
