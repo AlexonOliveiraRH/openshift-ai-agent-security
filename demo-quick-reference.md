@@ -5,19 +5,21 @@
 ### Cluster Access
 
 ```bash
-oc login https://api.example.alolivei.tamlab.rdu2.redhat.com:6443
+oc login https://api.example.com:6443
 ```
 
 ### Key URLs
 
 | Component | URL |
 |---|---|
-| **RHBK Admin** | `https://keycloak-keycloak.apps.example.alolivei.tamlab.rdu2.redhat.com/admin` |
-| **Target API (unsecured)** | `https://target-api-unsecured-agent-demo.apps.example.alolivei.tamlab.rdu2.redhat.com` |
-| **Target API (secured)** | `https://target-api-secured-agent-demo.apps.example.alolivei.tamlab.rdu2.redhat.com` |
-| **LLM Server** | `https://llm-server-llm-serving.apps.example.alolivei.tamlab.rdu2.redhat.com` |
-| **MCP Server** | `https://mcp-server-mcp-server.apps.example.alolivei.tamlab.rdu2.redhat.com` |
-| **Perses Dashboard** | OpenShift Console -> Observe -> Dashboards -> agent-security |
+| **RHBK Admin** | `https://keycloak-keycloak.apps.example.com/admin` |
+| **Target API (unsecured)** | `https://target-api-unsecured-agent-demo.apps.example.com` |
+| **Target API (secured)** | `https://target-api-secured-agent-demo.apps.example.com` |
+| **LLM Server** | `https://llm-server-llm-serving.apps.example.com` |
+| **MCP Server** | `https://mcp-server-mcp-server.apps.example.com` |
+| **Perses Dashboard** | OpenShift Console -> Observe -> Dashboards (Perses) -> agent-security |
+| **PromQL Metrics** | OpenShift Console -> Observe -> Metrics |
+| **Security Alerts** | OpenShift Console -> Observe -> Alerting (filter: User) |
 
 ### Credentials
 
@@ -34,9 +36,9 @@ oc login https://api.example.alolivei.tamlab.rdu2.redhat.com:6443
 bash lab/scripts/verify.sh
 
 # Quick health checks
-curl -sk https://target-api-unsecured-agent-demo.apps.example.alolivei.tamlab.rdu2.redhat.com/health
-curl -sk https://target-api-secured-agent-demo.apps.example.alolivei.tamlab.rdu2.redhat.com/health
-curl -sk https://llm-server-llm-serving.apps.example.alolivei.tamlab.rdu2.redhat.com/health
+curl -sk https://target-api-unsecured-agent-demo.apps.example.com/health
+curl -sk https://target-api-secured-agent-demo.apps.example.com/health
+curl -sk https://llm-server-llm-serving.apps.example.com/health
 ```
 
 ### Demo Commands
@@ -44,16 +46,16 @@ curl -sk https://llm-server-llm-serving.apps.example.alolivei.tamlab.rdu2.redhat
 **Scenario 1: No Auth (The Problem)**
 ```bash
 python3 lab/agent/agent.py \
-  --target https://target-api-unsecured-agent-demo.apps.example.alolivei.tamlab.rdu2.redhat.com \
+  --target https://target-api-unsecured-agent-demo.apps.example.com \
   --scenario no-auth --no-verify
 ```
 
 **Scenario 2: With RHBK Auth (The Solution)**
 ```bash
 python3 lab/agent/llm_agent.py \
-  --target https://target-api-secured-agent-demo.apps.example.alolivei.tamlab.rdu2.redhat.com \
+  --target https://target-api-secured-agent-demo.apps.example.com \
   --scenario with-auth \
-  --keycloak-url https://keycloak-keycloak.apps.example.alolivei.tamlab.rdu2.redhat.com \
+  --keycloak-url https://keycloak-keycloak.apps.example.com \
   --client-id deployment-agent \
   --client-secret deployment-agent-secret \
   --no-verify
@@ -62,9 +64,9 @@ python3 lab/agent/llm_agent.py \
 **Scenario 3: Scope Violation (The Boundary)**
 ```bash
 python3 lab/agent/llm_agent.py \
-  --target https://target-api-secured-agent-demo.apps.example.alolivei.tamlab.rdu2.redhat.com \
+  --target https://target-api-secured-agent-demo.apps.example.com \
   --scenario scope-violation \
-  --keycloak-url https://keycloak-keycloak.apps.example.alolivei.tamlab.rdu2.redhat.com \
+  --keycloak-url https://keycloak-keycloak.apps.example.com \
   --client-id deployment-agent \
   --client-secret deployment-agent-secret \
   --no-verify
@@ -92,9 +94,9 @@ bash lab/scripts/demo.sh --llm
 If LLM is slow or down, use the simple agent (no LLM needed):
 ```bash
 python3 lab/agent/agent.py \
-  --target https://target-api-secured-agent-demo.apps.example.alolivei.tamlab.rdu2.redhat.com \
+  --target https://target-api-secured-agent-demo.apps.example.com \
   --scenario all \
-  --keycloak-url https://keycloak-keycloak.apps.example.alolivei.tamlab.rdu2.redhat.com \
+  --keycloak-url https://keycloak-keycloak.apps.example.com \
   --client-id deployment-agent \
   --client-secret deployment-agent-secret \
   --no-verify
@@ -105,17 +107,17 @@ python3 lab/agent/agent.py \
 ```bash
 # Get a token
 TOKEN=$(curl -sk -X POST \
-  https://keycloak-keycloak.apps.example.alolivei.tamlab.rdu2.redhat.com/realms/agents/protocol/openid-connect/token \
+  https://keycloak-keycloak.apps.example.com/realms/agents/protocol/openid-connect/token \
   -d "grant_type=client_credentials&client_id=deployment-agent&client_secret=deployment-agent-secret" \
   | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
 
 # Use it
 curl -sk -H "Authorization: Bearer $TOKEN" \
-  https://target-api-secured-agent-demo.apps.example.alolivei.tamlab.rdu2.redhat.com/api/deployments
+  https://target-api-secured-agent-demo.apps.example.com/api/deployments
 
 # Try secrets (should get 403)
 curl -sk -H "Authorization: Bearer $TOKEN" \
-  https://target-api-secured-agent-demo.apps.example.alolivei.tamlab.rdu2.redhat.com/api/secrets
+  https://target-api-secured-agent-demo.apps.example.com/api/secrets
 ```
 
 ### Product Stack
@@ -127,4 +129,5 @@ curl -sk -H "Authorization: Bearer $TOKEN" \
 | llama.cpp + IBM Granite 4.2 3B | server-b9994 / Q4_K_M | llm-serving |
 | Red Hat Kubernetes MCP Server | v0.0.65 | mcp-server |
 | Red Hat build of OpenTelemetry | 3.10 | agent-demo |
-| Red Hat build of Perses (COO) | 1.5 | agent-demo |
+| Cluster Observability Operator | 1.5 | openshift-operators |
+| Red Hat build of Perses (via COO) | 1.5 | openshift-operators |

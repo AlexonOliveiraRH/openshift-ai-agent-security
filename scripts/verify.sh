@@ -28,7 +28,7 @@ check() {
 echo -e "\n${BOLD}Summit Connect 2026 - Component Verification${RESET}"
 echo -e "${BOLD}==============================================${RESET}\n"
 
-CLUSTER_DOMAIN=$(oc get ingresses.config cluster -o jsonpath='{.spec.domain}' 2>/dev/null || echo "apps.example.alolivei.tamlab.rdu2.redhat.com")
+CLUSTER_DOMAIN=$(oc get ingresses.config cluster -o jsonpath='{.spec.domain}' 2>/dev/null || echo "apps.example.com")
 
 echo -e "${BOLD}Namespaces:${RESET}"
 check "keycloak namespace" "oc get ns keycloak"
@@ -61,8 +61,13 @@ echo -e "\n${BOLD}RHBK Configuration:${RESET}"
 check "Agents realm exists" "curl -sk https://keycloak-keycloak.${CLUSTER_DOMAIN}/realms/agents | grep -q agents"
 
 echo -e "\n${BOLD}Monitoring:${RESET}"
+check "OTel Collector pod" "oc get pods -n agent-demo -l app.kubernetes.io/name=otel-collector-collector -o name | grep -q ."
 check "ServiceMonitor exists" "oc get servicemonitor otel-collector-monitor -n agent-demo -o name"
-check "PersesDashboard exists" "oc get persesdashboard agent-security -n agent-demo -o name"
+check "PrometheusRule exists" "oc get prometheusrule agent-security-alerts -n agent-demo -o name"
+check "UIPlugin monitoring" "oc get uiplugin monitoring -o jsonpath='{.status.conditions[?(@.type==\"Available\")].status}' | grep -q True"
+check "Perses server" "oc get pods -n openshift-operators -l app.kubernetes.io/name=perses --field-selector=status.phase=Running -o name | grep -q ."
+check "PersesGlobalDatasource" "oc get persesglobaldatasource thanos-querier-global-datasource -o jsonpath='{.status.conditions[?(@.type==\"Available\")].status}' | grep -q True"
+check "PersesDashboard available" "oc get persesdashboard agent-security -n agent-demo -o jsonpath='{.status.conditions[?(@.type==\"Available\")].status}' | grep -q True"
 
 echo -e "\n${BOLD}============================================${RESET}"
 echo -e "  ${GREEN}Passed: ${PASS}${RESET}  |  ${RED}Failed: ${FAIL}${RESET}"

@@ -1,7 +1,9 @@
 # Monitoring Stack for Agent Security Demo
+# All resources below are GA and officially supported by Red Hat.
+#
 # Prerequisites:
-#   - Red Hat build of OpenTelemetry operator installed
-#   - Cluster Observability Operator (COO) 1.5 installed
+#   - Red Hat build of OpenTelemetry operator installed (GA)
+#   - Cluster Observability Operator (COO) installed (GA)
 #   - OpenShift user workload monitoring enabled:
 #     oc apply -f - <<EOF
 #     apiVersion: v1
@@ -13,8 +15,28 @@
 #       config.yaml: |
 #         enableUserWorkload: true
 #     EOF
+#
+# Components:
+#   1. OpenTelemetryCollector - receives OTLP metrics from Target API (GA)
+#   2. ServiceMonitor - Prometheus scrapes the OTel Collector (GA)
+#   3. PrometheusRule - alerts for agent scope violations (GA)
+#   4. UIPlugin (Monitoring) - enables Perses dashboards in OCP console (GA)
+#   5. PersesGlobalDatasource - connects Perses to Thanos Querier (GA)
+#   6. PersesDashboard - agent security metrics dashboard (GA)
+#
+# Visualization options in the OpenShift console:
+#   - Observe > Metrics: run PromQL queries (see docs/guide-demo.md)
+#   - Observe > Alerting: see scope violation alerts firing
+#   - Observe > Dashboards (Perses): visual dashboard with panels
+#
+# References:
+#   - https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/html/monitoring/
+#   - https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/html/monitoring/managing-metrics
+#   - https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/html/monitoring/managing-alerts
+#   - https://developers.redhat.com/articles/2026/07/07/manage-observability-red-hat-build-perses
 ---
 # OpenTelemetry Collector - receives OTLP metrics from Target API
+# Doc: https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/html/red_hat_build_of_opentelemetry/
 apiVersion: opentelemetry.io/v1beta1
 kind: OpenTelemetryCollector
 metadata:
@@ -40,6 +62,7 @@ spec:
           exporters: [prometheus]
 ---
 # ServiceMonitor - Prometheus scrapes the OTel Collector's /metrics endpoint
+# Doc: https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/html/monitoring/managing-metrics#specifying-how-a-service-is-monitored_managing-metrics
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -55,155 +78,209 @@ spec:
     - port: monitoring
       interval: 10s
 ---
-# PersesDashboard - Agent Security Authorization Dashboard
+# PrometheusRule - alerts for agent security events
+# Doc: https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/html/monitoring/managing-alerts#creating-alerting-rules-for-user-defined-projects_managing-alerts
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: agent-security-alerts
+  namespace: agent-demo
+  labels:
+    app: agent-security
+spec:
+  groups:
+    - name: agent-security.rules
+      rules:
+        - alert: AgentScopeViolation
+          expr: increase(agent_scope_violations_total[5m]) > 0
+          for: 0m
+          labels:
+            severity: warning
+            component: agent-security
+          annotations:
+            summary: "Agent scope violation detected"
+            description: "Agent {{ $labels.client_id }} attempted unauthorized action: {{ $labels.detail }}. Violation count: {{ $value }}."
+        - alert: AgentUnauthorizedAccess
+          expr: increase(agent_auth_requests_total{decision="denied"}[5m]) > 0
+          for: 0m
+          labels:
+            severity: warning
+            component: agent-security
+          annotations:
+            summary: "Agent authorization denied"
+            description: "Agent {{ $labels.client_id }} was denied access to {{ $labels.action }}. The agent's OAuth2 scopes did not include the required permission."
+        - alert: AnonymousAgentActivity
+          expr: increase(agent_auth_requests_total{client_id="anonymous"}[5m]) > 0
+          for: 0m
+          labels:
+            severity: critical
+            component: agent-security
+          annotations:
+            summary: "Anonymous agent activity detected"
+            description: "An unauthenticated agent performed {{ $labels.action }} without identity. This indicates the API endpoint has no OAuth2 enforcement."
+        - alert: HighScopeViolationRate
+          expr: sum(increase(agent_scope_violations_total[15m])) > 5
+          for: 0m
+          labels:
+            severity: critical
+            component: agent-security
+          annotations:
+            summary: "High rate of scope violations"
+            description: "More than 5 scope violations detected in the last 15 minutes. Total: {{ $value }}. This may indicate an agent misconfiguration or an attack."
+---
+# UIPlugin - enables Perses dashboard visualization in the OpenShift console
+# The Monitoring type UIPlugin is GA (api-support: GeneralAvailability)
+# Doc: https://developers.redhat.com/articles/2026/07/07/manage-observability-red-hat-build-perses
+apiVersion: observability.openshift.io/v1alpha1
+kind: UIPlugin
+metadata:
+  name: monitoring
+spec:
+  type: Monitoring
+  monitoring:
+    perses:
+      enabled: true
+---
+# PersesGlobalDatasource - connects Perses to the cluster's Thanos Querier
+# The TLS secret is auto-created by the operator from the service certificate
+apiVersion: perses.dev/v1alpha2
+kind: PersesGlobalDatasource
+metadata:
+  name: thanos-querier-global-datasource
+spec:
+  config:
+    display:
+      name: "Thanos Querier Global Datasource"
+    default: true
+    plugin:
+      kind: "PrometheusDatasource"
+      spec:
+        proxy:
+          kind: HTTPProxy
+          spec:
+            url: https://thanos-querier.openshift-monitoring.svc.cluster.local:9091
+            secret: thanos-querier-global-datasource-secret
+  client:
+    tls:
+      enable: true
+      caCert:
+        type: file
+        certPath: /ca/service-ca.crt
+---
+# PersesDashboard - Agent Security metrics dashboard
+# Displays authorization decisions, scope violations, and agent activity
 apiVersion: perses.dev/v1alpha2
 kind: PersesDashboard
 metadata:
   name: agent-security
   namespace: agent-demo
-  labels:
-    app: agent-security-dashboard
 spec:
-  display:
-    name: "Agent Security - Authorization Dashboard"
-  duration: 15m
-  refreshInterval: 10s
-  variables: []
-  layouts:
-    - kind: Grid
-      spec:
-        display:
-          title: "Overview"
-        items:
-          - x: 0
-            y: 0
-            width: 8
-            height: 4
-            content:
-              $ref: "#/spec/panels/auth_decisions"
-          - x: 8
-            y: 0
-            width: 4
-            height: 4
-            content:
-              $ref: "#/spec/panels/scope_violations"
-          - x: 12
-            y: 0
-            width: 4
-            height: 4
-            content:
-              $ref: "#/spec/panels/active_agents"
-          - x: 16
-            y: 0
-            width: 8
-            height: 4
-            content:
-              $ref: "#/spec/panels/services_reporting"
-    - kind: Grid
-      spec:
-        display:
-          title: "Trends"
-        items:
-          - x: 0
-            y: 0
-            width: 12
-            height: 6
-            content:
-              $ref: "#/spec/panels/auth_over_time"
-          - x: 12
-            y: 0
-            width: 12
-            height: 6
-            content:
-              $ref: "#/spec/panels/violations_over_time"
-  panels:
-    auth_decisions:
-      kind: Panel
-      spec:
-        display:
-          name: "Authorization Decisions"
-        plugin:
-          kind: StatChart
-          spec: {}
-        queries:
-          - kind: TimeSeriesQuery
-            spec:
-              plugin:
-                kind: PrometheusTimeSeriesQuery
-                spec:
-                  query: "sum by (decision) (agent_auth_requests_total)"
-    scope_violations:
-      kind: Panel
-      spec:
-        display:
-          name: "Scope Violations"
-        plugin:
-          kind: StatChart
-          spec: {}
-        queries:
-          - kind: TimeSeriesQuery
-            spec:
-              plugin:
-                kind: PrometheusTimeSeriesQuery
-                spec:
-                  query: "sum(agent_scope_violations_total) or vector(0)"
-    active_agents:
-      kind: Panel
-      spec:
-        display:
-          name: "Active Agents"
-        plugin:
-          kind: StatChart
-          spec: {}
-        queries:
-          - kind: TimeSeriesQuery
-            spec:
-              plugin:
-                kind: PrometheusTimeSeriesQuery
-                spec:
-                  query: "count(count by (client_id) (agent_auth_requests_total{client_id!='anonymous'})) or vector(0)"
-    services_reporting:
-      kind: Panel
-      spec:
-        display:
-          name: "Services Reporting"
-        plugin:
-          kind: StatChart
-          spec: {}
-        queries:
-          - kind: TimeSeriesQuery
-            spec:
-              plugin:
-                kind: PrometheusTimeSeriesQuery
-                spec:
-                  query: "count(count by (service_name) (agent_auth_requests_total)) or vector(0)"
-    auth_over_time:
-      kind: Panel
-      spec:
-        display:
-          name: "Authorization Decisions Over Time"
-        plugin:
-          kind: TimeSeriesChart
-          spec: {}
-        queries:
-          - kind: TimeSeriesQuery
-            spec:
-              plugin:
-                kind: PrometheusTimeSeriesQuery
-                spec:
-                  query: "sum by (decision) (increase(agent_auth_requests_total[1m]))"
-    violations_over_time:
-      kind: Panel
-      spec:
-        display:
-          name: "Scope Violations Over Time"
-        plugin:
-          kind: TimeSeriesChart
-          spec: {}
-        queries:
-          - kind: TimeSeriesQuery
-            spec:
-              plugin:
-                kind: PrometheusTimeSeriesQuery
-                spec:
-                  query: "sum by (client_id, detail) (increase(agent_scope_violations_total[1m]))"
+  config:
+    display:
+      name: "AI Agent Security Monitor"
+    duration: 1h
+    variables: []
+    panels:
+      authDecisions:
+        kind: Panel
+        spec:
+          display:
+            name: "Authorization Decisions"
+            description: "Agent auth requests by decision (authorized vs denied)"
+          plugin:
+            kind: TimeSeriesChart
+            spec: {}
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    query: "sum by (decision) (agent_auth_requests_total)"
+      scopeViolations:
+        kind: Panel
+        spec:
+          display:
+            name: "Scope Violations"
+            description: "Agent scope violation attempts over time"
+          plugin:
+            kind: TimeSeriesChart
+            spec: {}
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    query: "sum by (client_id, detail) (agent_scope_violations_total)"
+      totalViolations:
+        kind: Panel
+        spec:
+          display:
+            name: "Total Violations"
+            description: "Total scope violations count"
+          plugin:
+            kind: StatChart
+            spec: {}
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    query: "sum(agent_scope_violations_total)"
+      agentActivity:
+        kind: Panel
+        spec:
+          display:
+            name: "Agent Activity by Client"
+            description: "Auth requests per agent client_id"
+          plugin:
+            kind: TimeSeriesChart
+            spec: {}
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    query: "sum by (client_id) (agent_auth_requests_total)"
+    layouts:
+      - kind: Grid
+        spec:
+          display:
+            title: "Overview"
+            collapse:
+              open: true
+          items:
+            - x: 0
+              y: 0
+              width: 8
+              height: 6
+              content:
+                "$ref": "#/spec/panels/totalViolations"
+            - x: 8
+              y: 0
+              width: 16
+              height: 6
+              content:
+                "$ref": "#/spec/panels/authDecisions"
+      - kind: Grid
+        spec:
+          display:
+            title: "Details"
+            collapse:
+              open: true
+          items:
+            - x: 0
+              y: 0
+              width: 12
+              height: 8
+              content:
+                "$ref": "#/spec/panels/scopeViolations"
+            - x: 12
+              y: 0
+              width: 12
+              height: 8
+              content:
+                "$ref": "#/spec/panels/agentActivity"

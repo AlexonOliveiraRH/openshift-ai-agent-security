@@ -21,10 +21,10 @@ solutions. Each issue includes symptoms, root cause, and the fix.
 
 Keycloak derives the token issuer (`iss` claim) from the URL used to
 request the token. When the agent uses the external Route
-(`https://keycloak-keycloak.apps.example:443`), the issuer in the token is:
+(`https://keycloak-keycloak.apps.example.com:443`), the issuer in the token is:
 
 ```
-https://keycloak-keycloak.apps.example.alolivei.tamlab.rdu2.redhat.com/realms/agents
+https://keycloak-keycloak.apps.example.com/realms/agents
 ```
 
 But when the Target API calls the internal introspection endpoint
@@ -141,45 +141,66 @@ oc get pods -n llm-serving -w
 
 ---
 
-## PersesDashboard Schema Errors
+## Perses Dashboard Not Visible in OpenShift Console
 
 ### Symptoms
 
-```
-error: error validating data: ValidationError(PersesDashboard.spec.panels):
-invalid type for io.perses.v1alpha2.PersesDashboard.spec.panels
-```
+- No "Dashboards (Perses)" option under Observe in the OpenShift console
+- Or the dashboard list is empty
 
 ### Root Cause
 
-PersesDashboard CR uses API version `v1alpha2` which requires explicit
-`kind` fields on every object (panels, layouts, queries). The `v1alpha1`
-API is deprecated.
+The UIPlugin must use `type: Monitoring` (not `type: Dashboards`). The
+`Monitoring` type is GA and automatically provisions the Perses server in
+the `openshift-operators` namespace. The `Dashboards` type is a separate
+feature with different behavior.
 
 ### Fix
 
-Ensure every object in the PersesDashboard spec includes a `kind` field:
+1. Verify the UIPlugin is correct:
 
-```yaml
-# Panels need kind: Panel
-panels:
-  authDecisions:
-    kind: Panel
-    spec:
-      display:
-        name: "Authorization Decisions"
-      queries:
-        - kind: TimeSeriesQuery  # Queries also need kind
-          spec: ...
-
-# Layouts need kind: Grid
-layouts:
-  - kind: Grid
-    spec:
-      display:
-        title: "Overview"
-      items: ...
+```bash
+oc get uiplugin monitoring -o yaml
+# Should show: type: Monitoring, monitoring.perses.enabled: true
+# Annotation should show: api-support: GeneralAvailability
 ```
+
+2. Check the Perses server pod (runs in `openshift-operators`, not in your
+   application namespace):
+
+```bash
+oc get pods -n openshift-operators -l app.kubernetes.io/name=perses
+# Should show: perses-0   Running
+```
+
+3. Check the PersesGlobalDatasource status:
+
+```bash
+oc get persesglobaldatasource thanos-querier-global-datasource \
+  -o jsonpath='{.status.conditions[?(@.type=="Available")].message}'
+# Should show: "GlobalDatasource (thanos-querier-global-datasource) created successfully"
+```
+
+4. Check the PersesDashboard status:
+
+```bash
+oc get persesdashboard agent-security -n agent-demo \
+  -o jsonpath='{.status.conditions[?(@.type=="Available")].message}'
+# Should show: "Dashboard (agent-security) created successfully"
+```
+
+5. If everything shows Available but the dashboard is not visible, do a hard
+   refresh of the console (Ctrl+Shift+R).
+
+### Common Mistakes
+
+- Using `UIPlugin type: Dashboards` instead of `type: Monitoring` - the
+  `Dashboards` type has different behavior and does not create the Perses
+  server automatically
+- Looking for the Perses pod in the application namespace (`agent-demo`) -
+  the COO deploys Perses in `openshift-operators`
+- Using `PersesDatasource` (namespace-scoped) instead of
+  `PersesGlobalDatasource` (cluster-scoped) for the Thanos Querier
 
 ---
 

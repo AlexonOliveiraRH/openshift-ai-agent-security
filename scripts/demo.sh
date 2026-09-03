@@ -23,7 +23,7 @@ CYAN="\033[96m"
 RESET="\033[0m"
 
 # Auto-detect cluster domain
-CLUSTER_DOMAIN=$(oc get ingresses.config cluster -o jsonpath='{.spec.domain}' 2>/dev/null || echo "apps.example.alolivei.tamlab.rdu2.redhat.com")
+CLUSTER_DOMAIN=$(oc get ingresses.config cluster -o jsonpath='{.spec.domain}' 2>/dev/null || echo "apps.example.com")
 
 # Endpoints
 TARGET_UNSECURED="https://target-api-unsecured-agent-demo.${CLUSTER_DOMAIN}"

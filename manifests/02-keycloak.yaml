@@ -1,6 +1,10 @@
 # Red Hat build of Keycloak (RHBK) 26.6 - Operator-managed
 # Prerequisites: Install the RHBK Operator from OperatorHub in the keycloak namespace
 #
+# IMPORTANT: Update spec.hostname.hostname below with your cluster's apps domain:
+#   CLUSTER_DOMAIN=$(oc get ingresses.config cluster -o jsonpath='{.spec.domain}')
+#   sed -i "s/apps.example.com/$CLUSTER_DOMAIN/" manifests/02-keycloak.yaml
+#
 # After applying this manifest, wait for the Keycloak pod to become ready,
 # then run scripts/setup-realm.sh to configure the agents realm.
 ---
@@ -16,7 +20,7 @@ spec:
   http:
     httpEnabled: true
   hostname:
-    hostname: keycloak-keycloak.apps.example.alolivei.tamlab.rdu2.redhat.com
+    hostname: keycloak-keycloak.apps.example.com
   proxy:
     headers: xforwarded
   additionalOptions:

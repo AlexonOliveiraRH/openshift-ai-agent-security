@@ -105,7 +105,7 @@ if [ -n "$MCP_SVC" ]; then
 fi
 
 # Step 7: Deploy Monitoring
-log "Step 7/7: Deploying monitoring stack (OTel + Perses)..."
+log "Step 7/7: Deploying monitoring stack (OTel + Alerting + Perses Dashboard)..."
 # Enable user workload monitoring
 oc apply -f - <<EOF
 apiVersion: v1
@@ -117,7 +117,14 @@ data:
   config.yaml: |
     enableUserWorkload: true
 EOF
-oc apply -f "$MANIFESTS_DIR/06-monitoring.yaml"
+# Apply namespace-scoped resources (OTel, ServiceMonitor, PrometheusRule, PersesDashboard)
+cat "$MANIFESTS_DIR/06-monitoring.yaml" | oc apply -f -
+oc wait --for=condition=Available deployment -l app.kubernetes.io/name=otel-collector-collector -n agent-demo --timeout=120s 2>/dev/null || \
+  warn "OTel Collector readiness timed out - check: oc get pods -n agent-demo"
+# Wait for Perses server (created by COO in openshift-operators)
+oc wait --for=condition=Ready pod -l app.kubernetes.io/name=perses -n openshift-operators --timeout=120s 2>/dev/null || \
+  warn "Perses server readiness timed out - check: oc get pods -n openshift-operators -l app.kubernetes.io/name=perses"
+log "Monitoring deployed: OTel Collector + ServiceMonitor + PrometheusRule + Perses Dashboard"
 
 echo -e "\n${GREEN}${BOLD}============================================${RESET}"
 echo -e "${GREEN}${BOLD}  Setup Complete!${RESET}"

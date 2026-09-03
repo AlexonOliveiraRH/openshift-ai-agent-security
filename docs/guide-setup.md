@@ -71,12 +71,13 @@ oc get csv -n openshift-opentelemetry-operator | grep opentelemetry
 ### 2c. Cluster Observability Operator (COO)
 
 Install from OperatorHub: search "Cluster Observability Operator" and install
-with default settings. This provides the PersesDashboard CRD.
+with default settings. This provides the Perses CRDs and the UIPlugin CR for
+enabling Perses dashboards in the OpenShift console.
 
 **Verify:**
 ```bash
 oc get csv -n openshift-operators | grep observability
-oc api-resources | grep persesdashboard
+oc api-resources | grep -E 'persesdashboard|uiplugin'
 ```
 
 ---
@@ -154,9 +155,9 @@ The Target API runs in two modes:
 - **Unsecured** (`REQUIRE_AUTH=false`): accepts all requests without authentication
 - **Secured** (`REQUIRE_AUTH=true`): validates tokens via RHBK introspection
 
-The manifest uses the pre-built image `quay.io/alexonoliveira/target-api:latest`
-and overrides the application code via a ConfigMap mount. This approach avoids
-rebuilding the container image when the code changes.
+The manifest uses a pre-built container image and overrides the application
+code via a ConfigMap mount. This approach avoids rebuilding the container
+image when the code changes.
 
 ```bash
 oc apply -f manifests/03-target-api.yaml -n agent-demo
@@ -282,10 +283,19 @@ oc get route mcp-server -n mcp-server
 ## Step 8: Deploy Monitoring Stack
 
 The monitoring stack uses OpenShift's built-in user workload monitoring
-(Prometheus) with:
-- `OpenTelemetryCollector` CR to receive OTLP metrics from the Target API
-- `ServiceMonitor` to scrape the OTel Collector's Prometheus endpoint
-- `PersesDashboard` CR to visualize authorization metrics
+(Prometheus) with three visualization options - all GA and officially supported:
+
+1. **Observe > Metrics** - run PromQL queries against agent security metrics
+2. **Observe > Alerting** - PrometheusRule fires alerts on scope violations
+3. **Observe > Dashboards (Perses)** - visual dashboard with panels
+
+Components deployed:
+- `OpenTelemetryCollector` CR - receives OTLP metrics from the Target API
+- `ServiceMonitor` - Prometheus scrapes the OTel Collector
+- `PrometheusRule` - 4 alerts for agent security events
+- `UIPlugin` (type: Monitoring) - enables Perses in the OCP console
+- `PersesGlobalDatasource` - connects Perses to Thanos Querier
+- `PersesDashboard` - agent security metrics dashboard
 
 ### 8a. Enable User Workload Monitoring
 
@@ -298,28 +308,76 @@ metadata:
   namespace: openshift-monitoring
 data:
   config.yaml: |
-    enableUserWorkloadMonitoring: true
+    enableUserWorkload: true
 EOF
 ```
 
-### 8b. Deploy OTel Collector, ServiceMonitor, and Perses Dashboard
+### 8b. Deploy All Monitoring Resources
+
+The monitoring manifest deploys all components in one step:
 
 ```bash
-oc apply -f manifests/06-monitoring.yaml -n agent-demo
+oc apply -f manifests/06-monitoring.yaml
+```
+
+### 8c. Wait for Resources
+
+```bash
+# Wait for OTel Collector
+oc wait --for=condition=Available deployment -l app.kubernetes.io/name=otel-collector-collector \
+  -n agent-demo --timeout=120s
+
+# Wait for Perses server (COO creates it in openshift-operators)
+oc wait --for=condition=Ready pod -l app.kubernetes.io/name=perses \
+  -n openshift-operators --timeout=120s
 ```
 
 **Verify:**
 ```bash
 # OTel Collector
-oc get pods -n agent-demo -l app.kubernetes.io/name=otel-collector
+oc get pods -n agent-demo -l app.kubernetes.io/name=otel-collector-collector
 # Should show: otel-collector-xxx   Running
 
-# ServiceMonitor
-oc get servicemonitor -n agent-demo
+# Perses server (managed by COO in openshift-operators)
+oc get pods -n openshift-operators -l app.kubernetes.io/name=perses
+# Should show: perses-0   Running
 
-# PersesDashboard
-oc get persesdashboard -n agent-demo
+# ServiceMonitor and PrometheusRule
+oc get servicemonitor,prometheusrule -n agent-demo
+
+# UIPlugin status
+oc get uiplugin monitoring -o jsonpath='{.status.conditions[?(@.type=="Available")].status}'
+# Should show: True
+
+# Perses datasource and dashboard (both should be Available)
+oc get persesglobaldatasource thanos-querier-global-datasource
+oc get persesdashboard agent-security -n agent-demo
 ```
+
+### 8d. Access Monitoring
+
+Open the OpenShift console:
+
+- **Observe > Metrics**: Enter PromQL queries to explore agent metrics.
+  Example queries:
+  - `sum by (decision) (agent_auth_requests_total)` - auth decisions overview
+  - `sum(agent_scope_violations_total)` - total scope violations
+  - `sum by (client_id, decision) (rate(agent_auth_requests_total[5m]))` - activity by agent
+
+- **Observe > Alerting**: View the 4 agent security alerts (they fire after
+  running demo scenarios that trigger scope violations).
+
+- **Observe > Dashboards (Perses)**: Select the **"AI Agent Security Monitor"**
+  dashboard. If it does not appear, do a hard refresh (Ctrl+Shift+R).
+
+The dashboard and metrics will be empty until you run the demo scenarios -
+each scenario generates `agent_auth_requests_total` and
+`agent_scope_violations_total` metrics.
+
+![Perses Dashboard - AI Agent Security Monitor](images/perses-dashboard-agent-security.png)
+
+*Example: Perses dashboard after running all demo scenarios, showing Total
+Violations, Authorization Decisions, Scope Violations, and Agent Activity.*
 
 ---
 
@@ -351,8 +409,10 @@ oc get pods -n mcp-server -o wide
 oc get route mcp-server -n mcp-server
 
 echo "=== Monitoring ==="
-oc get servicemonitor -n agent-demo
+oc get servicemonitor,prometheusrule -n agent-demo
+oc get uiplugin monitoring
 oc get persesdashboard -n agent-demo
+oc get pods -n openshift-operators -l app.kubernetes.io/name=perses
 ```
 
 All pods should be in `Running` state and all routes should be accessible.

@@ -16,11 +16,11 @@ Set these once before running any scenario:
 
 ```bash
 # Target API URLs
-export UNSECURED_URL="https://target-api-unsecured-agent-demo.apps.example.alolivei.tamlab.rdu2.redhat.com"
-export SECURED_URL="https://target-api-secured-agent-demo.apps.example.alolivei.tamlab.rdu2.redhat.com"
+export UNSECURED_URL="https://target-api-unsecured-agent-demo.apps.example.com"
+export SECURED_URL="https://target-api-secured-agent-demo.apps.example.com"
 
 # Keycloak
-export KEYCLOAK_URL="https://keycloak-keycloak.apps.example.alolivei.tamlab.rdu2.redhat.com"
+export KEYCLOAK_URL="https://keycloak-keycloak.apps.example.com"
 
 # Client credentials
 export DEPLOY_SECRET="deployment-agent-secret"
@@ -29,7 +29,7 @@ export ADMIN_SECRET="admin-agent-secret"
 # LLM (internal service - use from within cluster or via route)
 export LLM_URL="http://llm-server.llm-serving.svc.cluster.local:8080"
 # Or via route:
-# export LLM_URL="https://llm-server-llm-serving.apps.example.alolivei.tamlab.rdu2.redhat.com"
+# export LLM_URL="https://llm-server-llm-serving.apps.example.com"
 ```
 
 ---
@@ -193,34 +193,68 @@ python3 agent/llm_agent.py \
 
 ## Monitoring Demo
 
-After running the scenarios, show the Perses dashboard to visualize the
-authorization metrics.
-
-### Open the Dashboard
+After running the scenarios, show all three monitoring views in the
+OpenShift console.
 
 ```bash
 # Get the OpenShift console URL
 echo "https://$(oc get route console -n openshift-console -o jsonpath='{.spec.host}')"
 ```
 
-Navigate to: **Observe > Dashboards > AI Agent Security - Authorization Dashboard**
+### Option 1: Observe > Metrics (PromQL)
 
-Or access Perses directly if available via route.
+Navigate to **Observe > Metrics** and run these queries:
 
-### What to Show
+| Query | What it shows |
+|-------|---------------|
+| `sum by (decision) (agent_auth_requests_total)` | Total auth decisions (authorized vs denied) |
+| `sum(agent_scope_violations_total)` | Total scope violations |
+| `sum by (client_id, decision) (rate(agent_auth_requests_total[5m]))` | Activity by agent |
+| `sum by (client_id, detail) (increase(agent_scope_violations_total[1m]))` | Violations by agent over time |
 
-1. **Authorization Decisions (Total)**: Bar chart showing authorized vs denied
-2. **Scope Violations**: Counter showing how many violations were detected
-3. **Requests by Agent**: Which agents made requests and their outcomes
-4. **Timeline**: Authorization decisions over time (run scenarios again to
-   see real-time updates)
+**Talking point**: "These are the same metrics that fire the alerts and
+populate the dashboard. Prometheus scrapes them from the OTel Collector
+every 10 seconds."
+
+### Option 2: Observe > Alerting
+
+Navigate to **Observe > Alerting** and filter by source "User". After
+running Scenario 3, these alerts fire:
+
+- **AgentScopeViolation** (warning) - "Agent deployment-agent attempted
+  unauthorized action: secrets:read required"
+- **AgentUnauthorizedAccess** (warning) - "Agent was denied access"
+- **HighScopeViolationRate** (critical) - fires if >5 violations in 15 min
+
+**Talking point**: "In production, these alerts integrate with PagerDuty,
+Slack, or your SIEM. Every scope violation generates a traceable alert."
+
+### Option 3: Observe > Dashboards (Perses)
+
+Navigate to **Observe > Dashboards (Perses)** and select the
+**"AI Agent Security Monitor"** dashboard in the `agent-demo` project.
+
+The dashboard shows 4 panels:
+1. **Total Violations** (stat) - count of scope violations
+2. **Authorization Decisions** (time series) - authorized vs denied over time
+3. **Scope Violations** (time series) - violations by agent and detail
+4. **Agent Activity by Client** (time series) - requests per client_id
+
+![Perses Dashboard - AI Agent Security Monitor](images/perses-dashboard-agent-security.png)
+
+*The Perses dashboard after running all 3 demo scenarios. The "Total Violations"
+panel shows 8 scope violations, the time series charts show authorized vs denied
+decisions and violation trends increasing as scenarios are executed.*
+
+**Talking point**: "This Perses dashboard is managed as code - it's a
+Kubernetes CR that you can version-control and deploy with GitOps."
 
 ### Generate More Metrics
 
-Run all scenarios in sequence to populate the dashboard:
+Run all scenarios in sequence to populate the views:
 
 ```bash
-# Quick sequence for dashboard demo
+# Quick sequence for monitoring demo
 python3 agent/agent.py --target "$UNSECURED_URL" --scenario no-auth --no-verify
 sleep 2
 python3 agent/agent.py --target "$SECURED_URL" --scenario with-auth \
@@ -233,7 +267,7 @@ python3 agent/agent.py --target "$SECURED_URL" --scenario scope-violation \
 ```
 
 Wait 10-15 seconds for metrics to flow through the pipeline:
-Target API -> OTel Collector -> Prometheus -> Perses
+Target API -> OTel Collector -> Prometheus -> Perses/Alerting
 
 ---
 

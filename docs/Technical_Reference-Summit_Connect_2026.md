@@ -340,7 +340,7 @@ EXPOSE 9090
 CMD ["python3", "/opt/app-root/src/app.py"]
 ```
 
-The actual running deployment uses `quay.io/alexonoliveira/target-api:latest` with a ConfigMap-based code override that mounts the updated `app.py` (with the `KEYCLOAK_FRONTEND_HOSTNAME` fix) over the baked-in copy.
+The actual running deployment uses `quay.io/<your-registry>/target-api:latest` with a ConfigMap-based code override that mounts the updated `app.py` (with the `KEYCLOAK_FRONTEND_HOSTNAME` fix) over the baked-in copy.
 
 ---
 
@@ -1077,4 +1077,4 @@ The demo uses simple scope-based authorization. Keycloak's Authorization Service
 
 *This document accompanies the Summit Connect 2026 Breakout Session: "Quem autorizou esse agente? Seguranca para agentes de IA no OpenShift com Red Hat build of Keycloak"*
 
-*For questions or follow-up discussions, contact: Alexon Oliveira (alolivei@redhat.com)*
+*For questions or follow-up discussions, contact: Alexon Oliveira (<your-email>)*

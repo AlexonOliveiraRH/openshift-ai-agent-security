@@ -3,6 +3,13 @@
 #
 # The app.py code is mounted via ConfigMap to include the X-Forwarded headers
 # fix for cross-URL token introspection on OpenShift Routes.
+#
+# IMPORTANT: Before applying, update the following values for your environment:
+#   1. Container image: replace quay.io/<your-registry>/target-api:latest with your image
+#      (build with: podman build -t <your-image> -f target-api/Containerfile target-api/)
+#   2. KEYCLOAK_FRONTEND_HOSTNAME: replace apps.example.com with your cluster's apps domain
+#      CLUSTER_DOMAIN=$(oc get ingresses.config cluster -o jsonpath='{.spec.domain}')
+#      sed -i "s/apps.example.com/$CLUSTER_DOMAIN/" manifests/03-target-api.yaml
 ---
 # ConfigMap with the application code (includes X-Forwarded headers fix)
 apiVersion: v1
@@ -304,7 +311,7 @@ spec:
     spec:
       containers:
         - name: target-api
-          image: quay.io/alexonoliveira/target-api:latest
+          image: quay.io/<your-registry>/target-api:latest
           env:
             - name: REQUIRE_AUTH
               value: "false"
@@ -372,7 +379,7 @@ spec:
     spec:
       containers:
         - name: target-api
-          image: quay.io/alexonoliveira/target-api:latest
+          image: quay.io/<your-registry>/target-api:latest
           env:
             - name: REQUIRE_AUTH
               value: "true"
@@ -385,7 +392,7 @@ spec:
             - name: KEYCLOAK_CLIENT_SECRET
               value: "target-api-secret"
             - name: KEYCLOAK_FRONTEND_HOSTNAME
-              value: "keycloak-keycloak.apps.example.alolivei.tamlab.rdu2.redhat.com"
+              value: "keycloak-keycloak.apps.example.com"
             - name: ENABLE_OTEL
               value: "true"
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
