@@ -12,7 +12,7 @@
     state: present
 
 - name: Create client scopes
-  middleware_automation.keycloak.keycloak_clientscope:
+  middleware_automation.keycloak.keycloak_client_scope:
     auth_keycloak_url: "{{ keycloak_url }}"
     auth_realm: master
     auth_username: "{{ keycloak_admin_user }}"
