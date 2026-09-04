@@ -1,148 +1,54 @@
 ---
-- name: Obtain Keycloak admin token
-  ansible.builtin.uri:
-    url: "{{ keycloak_url }}/realms/master/protocol/openid-connect/token"
-    method: POST
-    body_format: form-urlencoded
-    body:
-      grant_type: password
-      client_id: admin-cli
-      username: "{{ keycloak_admin_user }}"
-      password: "{{ keycloak_admin_pass }}"
-    validate_certs: "{{ validate_certs }}"
-    status_code: [200]
-  register: _token_response
-
-- name: Set admin token fact
-  ansible.builtin.set_fact:
-    admin_token: "{{ _token_response.json.access_token }}"
-
 - name: Create agents realm
-  ansible.builtin.uri:
-    url: "{{ keycloak_url }}/admin/realms"
-    method: POST
-    headers:
-      Authorization: "Bearer {{ admin_token }}"
-      Content-Type: "application/json"
-    body_format: json
-    body:
-      realm: "{{ keycloak_realm }}"
-      enabled: true
-      displayName: "AI Agents Realm"
+  middleware_automation.keycloak.keycloak_realm:
+    auth_keycloak_url: "{{ keycloak_url }}"
+    auth_realm: master
+    auth_username: "{{ keycloak_admin_user }}"
+    auth_password: "{{ keycloak_admin_pass }}"
     validate_certs: "{{ validate_certs }}"
-    status_code: [201, 409]
+    realm: "{{ keycloak_realm }}"
+    enabled: true
+    display_name: "AI Agents Realm"
+    state: present
 
 - name: Create client scopes
-  ansible.builtin.uri:
-    url: "{{ keycloak_url }}/admin/realms/{{ keycloak_realm }}/client-scopes"
-    method: POST
-    headers:
-      Authorization: "Bearer {{ admin_token }}"
-      Content-Type: "application/json"
-    body_format: json
-    body:
-      name: "{{ item }}"
-      description: "Allows {{ item }} operations"
-      protocol: openid-connect
-      attributes:
-        include.in.token.scope: "true"
-        display.on.consent.screen: "true"
+  middleware_automation.keycloak.keycloak_clientscope:
+    auth_keycloak_url: "{{ keycloak_url }}"
+    auth_realm: master
+    auth_username: "{{ keycloak_admin_user }}"
+    auth_password: "{{ keycloak_admin_pass }}"
     validate_certs: "{{ validate_certs }}"
-    status_code: [201, 409]
+    realm: "{{ keycloak_realm }}"
+    name: "{{ item }}"
+    description: "Allows {{ item }} operations"
+    protocol: openid-connect
+    attributes:
+      include.in.token.scope: "true"
+      display.on.consent.screen: "true"
+    state: present
   loop: "{{ keycloak_client_scopes }}"
 
-- name: Retrieve client scope IDs
-  ansible.builtin.uri:
-    url: "{{ keycloak_url }}/admin/realms/{{ keycloak_realm }}/client-scopes"
-    method: GET
-    headers:
-      Authorization: "Bearer {{ admin_token }}"
-    validate_certs: "{{ validate_certs }}"
-    status_code: [200]
-  register: _scopes_response
-
-- name: Build scope name-to-ID map
-  ansible.builtin.set_fact:
-    scope_id_map: >-
-      {{ scope_id_map | default({}) | combine({item.name: item.id}) }}
-  loop: "{{ _scopes_response.json }}"
-  when: item.name in keycloak_client_scopes
-
 - name: Create Keycloak clients
-  ansible.builtin.uri:
-    url: "{{ keycloak_url }}/admin/realms/{{ keycloak_realm }}/clients"
-    method: POST
-    headers:
-      Authorization: "Bearer {{ admin_token }}"
-      Content-Type: "application/json"
-    body_format: json
-    body:
-      clientId: "{{ item.client_id }}"
-      name: "{{ item.name }}"
-      description: "{{ item.description }}"
-      enabled: true
-      clientAuthenticatorType: client-secret
-      secret: "{{ item.secret }}"
-      serviceAccountsEnabled: "{{ item.service_accounts }}"
-      directAccessGrantsEnabled: false
-      publicClient: false
-      protocol: openid-connect
-      defaultClientScopes: []
-      optionalClientScopes: []
+  middleware_automation.keycloak.keycloak_client:
+    auth_keycloak_url: "{{ keycloak_url }}"
+    auth_realm: master
+    auth_username: "{{ keycloak_admin_user }}"
+    auth_password: "{{ keycloak_admin_pass }}"
     validate_certs: "{{ validate_certs }}"
-    status_code: [201, 409]
+    realm: "{{ keycloak_realm }}"
+    client_id: "{{ item.client_id }}"
+    name: "{{ item.name }}"
+    description: "{{ item.description }}"
+    enabled: true
+    client_authenticator_type: client-secret
+    secret: "{{ item.secret }}"
+    service_accounts_enabled: "{{ item.service_accounts }}"
+    direct_access_grants_enabled: false
+    public_client: false
+    protocol: openid-connect
+    default_client_scopes: "{{ item.scopes }}"
+    protocol_mappers: "{{ keycloak_audience_mapper if item.service_accounts else omit }}"
+    state: present
   loop: "{{ keycloak_clients }}"
-  loop_control:
-    label: "{{ item.client_id }}"
-
-- name: Retrieve client UUIDs
-  ansible.builtin.uri:
-    url: "{{ keycloak_url }}/admin/realms/{{ keycloak_realm }}/clients"
-    method: GET
-    headers:
-      Authorization: "Bearer {{ admin_token }}"
-    validate_certs: "{{ validate_certs }}"
-    status_code: [200]
-  register: _clients_response
-
-- name: Build client-id-to-UUID map
-  ansible.builtin.set_fact:
-    client_uuid_map: >-
-      {{ client_uuid_map | default({}) | combine({item.clientId: item.id}) }}
-  loop: "{{ _clients_response.json }}"
-  when: item.clientId in (keycloak_clients | map(attribute='client_id'))
-
-- name: Assign default client scopes
-  ansible.builtin.uri:
-    url: "{{ keycloak_url }}/admin/realms/{{ keycloak_realm }}/clients/{{ client_uuid_map[item.0.client_id] }}/default-client-scopes/{{ scope_id_map[item.1] }}"
-    method: PUT
-    headers:
-      Authorization: "Bearer {{ admin_token }}"
-    validate_certs: "{{ validate_certs }}"
-    status_code: [204]
-  loop: "{{ keycloak_clients | subelements('scopes', skip_missing=True) }}"
-  loop_control:
-    label: "{{ item.0.client_id }} <- {{ item.1 }}"
-  when: item.0.scopes | length > 0
-
-- name: Add audience protocol mapper to agent clients
-  ansible.builtin.uri:
-    url: "{{ keycloak_url }}/admin/realms/{{ keycloak_realm }}/clients/{{ client_uuid_map[item.client_id] }}/protocol-mappers/models"
-    method: POST
-    headers:
-      Authorization: "Bearer {{ admin_token }}"
-      Content-Type: "application/json"
-    body_format: json
-    body:
-      name: "target-api-audience"
-      protocol: openid-connect
-      protocolMapper: oidc-audience-mapper
-      config:
-        included.client.audience: "{{ audience_mapper_client_id }}"
-        id.token.claim: "false"
-        access.token.claim: "true"
-    validate_certs: "{{ validate_certs }}"
-    status_code: [201, 409]
-  loop: "{{ keycloak_clients | selectattr('service_accounts') | list }}"
   loop_control:
     label: "{{ item.client_id }}"

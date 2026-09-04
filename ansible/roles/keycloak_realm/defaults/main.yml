@@ -32,3 +32,12 @@ keycloak_clients:
       - "secrets:write"
 
 audience_mapper_client_id: "target-api"
+
+keycloak_audience_mapper:
+  - name: "target-api-audience"
+    protocol: openid-connect
+    protocolMapper: oidc-audience-mapper
+    config:
+      included.client.audience: "{{ audience_mapper_client_id }}"
+      id.token.claim: "false"
+      access.token.claim: "true"
