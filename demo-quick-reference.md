@@ -127,7 +127,7 @@ curl -sk -H "Authorization: Bearer $TOKEN" \
 | Red Hat build of Keycloak (RHBK) | 26.6 | keycloak |
 | OpenShift Container Platform | 4.22 | - |
 | llama.cpp + IBM Granite 4.2 3B | server-b9994 / Q4_K_M | llm-serving |
-| Red Hat Kubernetes MCP Server | v0.0.65 | mcp-server |
+| Red Hat Kubernetes MCP Server | v0.1.0 | mcp-server |
 | Red Hat build of OpenTelemetry | 3.10 | agent-demo |
 | Cluster Observability Operator | 1.5 | openshift-operators |
 | Red Hat build of Perses (via COO) | 1.5 | openshift-operators |

@@ -31,13 +31,13 @@
     - role: keycloak
       tags: [keycloak]
     - role: keycloak_realm
-      tags: [keycloak, realm]
+      tags: [keycloak, keycloak_realm]
     - role: target_api
-      tags: [target-api]
+      tags: [target_api]
     - role: llm_server
-      tags: [llm]
+      tags: [llm_server]
     - role: mcp_server
-      tags: [mcp]
+      tags: [mcp_server]
     - role: monitoring
       tags: [monitoring]
 

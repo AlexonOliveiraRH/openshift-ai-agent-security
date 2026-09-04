@@ -8,7 +8,7 @@
     values_files:
       - "{{ playbook_dir }}/../manifests/05-mcp-server-values.yaml"
     wait: true
-    wait_timeout: "{{ wait_timeout }}"
+    wait_timeout: "{{ wait_timeout }}s"
 
 - name: Get MCP Server service name
   kubernetes.core.k8s_info:

@@ -83,7 +83,7 @@ Authorization is enforced server-side at the API/MCP boundary - never inside the
     │  │                  │    │                                          │    │
     │  │  ┌────────────┐  │    │  ┌──────────────────────────────────┐   │    │
     │  │  │ llama.cpp   │  │    │  │  Red Hat Kubernetes MCP Server   │   │    │
-    │  │  │ server      │  │    │  │  v0.0.65 (Helm)                  │   │    │
+    │  │  │ server      │  │    │  │  v0.1.0 (Helm)                  │   │    │
     │  │  │             │  │    │  │  JSON-RPC 2.0 / HTTP             │   │    │
     │  │  │ Granite 4.2 │  │    │  └──────────────────────────────────┘   │    │
     │  │  │ 3B Q4_K_M   │  │    └──────────────────────────────────────────┘    │
@@ -112,7 +112,7 @@ Authorization is enforced server-side at the API/MCP boundary - never inside the
 | Target API (Unsecured) | Custom (UBI9 Python 3.12) | 1.0 | `agent-demo` | Baseline API without auth (demonstrates the problem) |
 | LLM Server | llama.cpp | server-b9994 | `llm-serving` | CPU inference with OpenAI-compatible API |
 | LLM Model | IBM Granite 4.2 3B Instruct | Q4_K_M GGUF | `llm-serving` | Tool-calling capable language model |
-| MCP Server | Red Hat Kubernetes MCP Server | 0.0.65 | `mcp-server` | MCP protocol endpoint for agent tool access |
+| MCP Server | Red Hat Kubernetes MCP Server | 0.1.0 | `mcp-server` | MCP protocol endpoint for agent tool access |
 | Metrics Collection | Red Hat build of OpenTelemetry | 3.10 | `agent-demo` | OTLP metrics collection and export |
 | Metrics Storage | OpenShift User Workload Monitoring | Built-in | `openshift-user-workload-monitoring` | Prometheus time-series storage |
 | Dashboards | Red Hat build of Perses (COO) | 1.5 | `agent-demo` | PersesDashboard CR for visualization |
@@ -174,7 +174,7 @@ spec:
   http:
     httpEnabled: true
   db:
-    vendor: h2             # Dev mode; use PostgreSQL for production
+    vendor: dev-file       # Embedded H2; use PostgreSQL for production
 ```
 
 The `proxy.headers: xforwarded` setting is critical. It tells Keycloak to trust `X-Forwarded-Proto` and `X-Forwarded-Host` headers from the OpenShift Router. Without this, Keycloak cannot correctly determine the external URL when running behind a TLS-terminating proxy.
@@ -442,15 +442,15 @@ curl http://llm-server.llm-serving.svc:8080/v1/chat/completions \
 
 #### What It Is
 
-The Red Hat Kubernetes MCP Server (`containers/kubernetes-mcp-server` v0.0.65) exposes Kubernetes cluster operations as MCP tools via JSON-RPC 2.0 over HTTP. It allows AI agents to discover and call Kubernetes operations through the standardized MCP protocol.
+The Red Hat Kubernetes MCP Server (`containers/kubernetes-mcp-server` v0.1.0) exposes Kubernetes cluster operations as MCP tools via JSON-RPC 2.0 over HTTP. It allows AI agents to discover and call Kubernetes operations through the standardized MCP protocol.
 
 #### Deployment
 
 Deployed via Helm chart in the `mcp-server` namespace:
 
 ```bash
-helm install mcp-server oci://quay.io/redhat/kubernetes-mcp-server-chart \
-  --version 0.0.65 \
+helm install mcp-server oci://ghcr.io/containers/charts/kubernetes-mcp-server \
+  --version 0.1.0 \
   --namespace mcp-server \
   --create-namespace
 ```
@@ -1027,7 +1027,7 @@ The demo uses simple scope-based authorization. Keycloak's Authorization Service
 | Red Hat build of OpenTelemetry | 3.10 | Metrics collection |
 | Red Hat build of Perses | via COO 1.5 | Dashboard visualization |
 | Cluster Observability Operator (COO) | 1.5 | Perses + monitoring integration |
-| Red Hat Kubernetes MCP Server | 0.0.65 | MCP protocol endpoint |
+| Red Hat Kubernetes MCP Server | 0.1.0 | MCP protocol endpoint |
 | UBI9 Python 3.12 | Latest | Target API base image |
 | IBM Granite 4.2 3B Instruct | Q4_K_M GGUF | Language model |
 | llama.cpp | server-b9994 | CPU inference engine |

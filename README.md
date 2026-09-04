@@ -89,7 +89,7 @@ to do.
 │  │ Namespace: llm-serving       │  │ Namespace: mcp-server        │    │
 │  │  ┌────────────────────┐      │  │  ┌────────────────────┐      │    │
 │  │  │ llama.cpp Server   │      │  │  │ Red Hat Kubernetes │      │    │
-│  │  │ + Granite 4.2 3B   │      │  │  │ MCP Server v0.0.65│      │    │
+│  │  │ + Granite 4.2 3B   │      │  │  │ MCP Server v0.1.0 │      │    │
 │  │  │ Q4_K_M (CPU)       │      │  │  │ (Helm deployed)   │      │    │
 │  │  │ ~14.6 tok/s        │      │  │  └────────────────────┘      │    │
 │  │  └────────────────────┘      │  └──────────────────────────────┘    │
