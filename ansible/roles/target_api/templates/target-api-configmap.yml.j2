@@ -54,7 +54,7 @@ data:
             _otel_resource = Resource.create({"service.name": "target-api"})
             if "OTEL_EXPORTER_OTLP_ENDPOINT" not in os.environ:
                 os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] = (
-                    "http://otel-collector.agent-demo.svc.cluster.local:4318"
+                    "http://otel-collector-collector.agent-demo.svc.cluster.local:4318"
                 )
             _otel_exporter = OTLPMetricExporter()
             _otel_reader = PeriodicExportingMetricReader(
@@ -275,6 +275,6 @@ data:
         mode = "SECURED (RHBK)" if REQUIRE_AUTH else "UNSECURED (no auth)"
         print(f"Target API running on port {port} - Mode: {mode}")
         if ENABLE_OTEL:
-            print(f"[OTEL] Metrics enabled -> {os.environ.get('OTEL_EXPORTER_OTLP_ENDPOINT', 'otel-collector.agent-demo:4318')}")
+            print(f"[OTEL] Metrics enabled -> {os.environ.get('OTEL_EXPORTER_OTLP_ENDPOINT', 'otel-collector-collector.agent-demo:4318')}")
         server.serve_forever()
 {% endraw %}

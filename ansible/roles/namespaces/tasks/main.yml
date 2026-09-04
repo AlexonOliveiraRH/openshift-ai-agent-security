@@ -1,4 +1,21 @@
 ---
+- name: Wait for namespaces to finish terminating
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Namespace
+    name: "{{ item }}"
+  register: ns_check
+  until: >-
+    ns_check.resources | length == 0 or
+    ns_check.resources[0].status.phase == 'Active'
+  retries: 60
+  delay: 5
+  loop:
+    - "{{ ns_keycloak }}"
+    - "{{ ns_agent_demo }}"
+    - "{{ ns_llm_serving }}"
+    - "{{ ns_mcp_server }}"
+
 - name: Create demo namespaces
   kubernetes.core.k8s:
     state: present
