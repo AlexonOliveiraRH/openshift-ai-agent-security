@@ -121,13 +121,34 @@ External (from presenter laptop or debug pod):
 
 ---
 
+> **The MCP scenarios do not run against the chart this lab deploys.**
+> `kubernetes-mcp-server` 0.1.0 exposes the Kubernetes API - `pods_list`,
+> `resources_get`, `namespaces_list` and 16 more. It does not implement
+> `list_deployments`, `list_secrets` or `get_audit_log`, which is what
+> `agent/mcp_llm_agent.py` calls. Verified against the deployed server on
+> 15 October 2026.
+>
+> The agent detects this after `tools/list` and reports `INCONCLUSIVE`
+> (exit 2) rather than calling tools that are not there. `scripts/demo.sh`
+> exits 2 when an MCP scenario is skipped.
+>
+> The REST scenarios - `agent/agent.py` and `agent/llm_agent.py` - are
+> unaffected and demonstrate the authorization story end to end. Closing
+> the MCP gap is an open architecture decision, not a bug fix: it needs
+> either a small MCP server that fronts the Target API with those three
+> tools, or dropping MCP from the demo.
+
 ## Prerequisites
 
 - OpenShift 4.22 cluster with cluster-admin access
 - `oc` CLI configured and logged in
 - `helm` CLI installed (v3.x)
+- `ansible-playbook` plus the collections in `ansible/requirements.yml`
+  (also required by `scripts/cleanup.sh`, which delegates to the playbook)
 - HuggingFace token (for model download) - export as `$HF_TOKEN`
 - Internet access from the cluster (for image pulls and model download)
+- **A node with 4Gi of memory free**, not merely allocatable, for the LLM
+  server. See below.
 
 ```bash
 # Quick check
@@ -136,6 +157,32 @@ helm version
 echo $HF_TOKEN
 oc whoami
 ```
+
+### Memory: the prerequisite that bites on compact clusters
+
+The LLM server requests 4Gi. On a compact cluster - three control-plane
+nodes also running workloads - OpenShift's own components can already
+request most of what the nodes have, and the pod never schedules. The only
+symptom is `Pending` with `Insufficient memory`, after the deploy has spent
+its full ten-minute rollout timeout waiting for it.
+
+Check before you start:
+
+```bash
+oc describe nodes | grep -A6 "Allocated resources" | grep -i memory
+```
+
+Compare the requested percentage against each node's allocatable memory. If
+no node has 4Gi free, deploy will refuse to start and tell you how much it
+is short by - it does not wait for a pod that cannot be scheduled.
+
+Measured on a 3-node compact cluster (15Gi allocatable per node): OpenShift
+core components requested 34.3Gi of the 43.5Gi available, leaving at most
+3.0Gi on the roomiest node. The lab did not fit. Options are to add a
+worker node, or to lower the request in `manifests/04-llm-server.yaml` and
+`llm_server_memory_request` together - bearing in mind that llama.cpp needs
+room for the model file plus the KV cache, so too low trades a `Pending`
+pod for an `OOMKilled` one.
 
 ---
 
@@ -159,13 +206,32 @@ ansible-playbook deploy.yml -i inventory/hosts.yml
 # 4. Verify
 ansible-playbook verify.yml -i inventory/hosts.yml
 
-# 5. Cleanup when done
+# 5. Validar o transporte das métricas, a partir da raiz do repositório
+cd ..
+python3 scripts/verify_metrics.py
+
+# 6. Cleanup when done
+cd ansible
 ansible-playbook cleanup.yml -i inventory/hosts.yml
 ```
 
 > **Note**: Before running, install 3 operators from OperatorHub:
 > **Red Hat build of Keycloak**, **Red Hat build of OpenTelemetry**, and
 > **Cluster Observability Operator (COO)**.
+
+> **Deploy starts with a preflight check and will refuse to run if it
+> finds a collision.** The lab uses names like `target-api-secured`,
+> `llm-models` and `hf-token`. If any of them is already taken by an
+> object the lab did not create, `deploy.yml` stops before writing
+> anything and lists what it found. This is deliberate: applying over
+> someone else's object would also stamp the lab's ownership label on it,
+> and cleanup would then delete it. Deploying into a project that already
+> exists is fine - only objects *inside* the namespaces are refused, and a
+> pre-existing namespace is left unlabelled so cleanup keeps it.
+>
+> The object list lives in
+> [`manifests/lab-objects.yml`](manifests/lab-objects.yml), shared by the
+> Ansible and Bash paths so they cannot disagree.
 
 For manual step-by-step setup or more details, see
 [docs/guide-setup.md](docs/guide-setup.md).
@@ -196,7 +262,10 @@ oc wait --for=condition=Ready keycloak/keycloak -n keycloak --timeout=300s
 ### 3. Configure Keycloak Realm
 
 ```bash
-export KEYCLOAK_URL="https://$(oc get route keycloak -n keycloak -o jsonpath='{.spec.host}')"
+# The RHBK operator names this Route itself, so find it by host.
+export KEYCLOAK_URL="https://$(oc get route -n keycloak \
+  -o jsonpath='{range .items[?(@.spec.host)]}{.spec.host}{"\n"}{end}' \
+  | grep '^keycloak-' | head -1)"
 export ADMIN_USER="temp-admin"
 export ADMIN_PASS="$(oc get secret keycloak-initial-admin -n keycloak -o jsonpath='{.data.password}' | base64 -d)"
 bash scripts/setup-realm.sh
@@ -228,15 +297,70 @@ helm install mcp-server oci://ghcr.io/containers/charts/kubernetes-mcp-server \
 
 ### 7. Deploy Monitoring Stack
 
+Namespace-scoped resources - the OTel Collector, ServiceMonitor,
+PrometheusRule and PersesDashboard:
+
 ```bash
 oc apply -f manifests/06-monitoring.yaml
 ```
+
+`UIPlugin` and `PersesGlobalDatasource` are cluster-scoped and shared. If
+the cluster already has them they belong to something else - apply yours
+only when they are absent, or you will reconfigure a cluster-wide object:
+
+```bash
+# `oc get ... || oc apply ...` applies on any failure, including a 403 or
+# a timeout - so a query you were not allowed to make became "it is not
+# there" and the apply reconfigured a cluster-wide object. Confirm the
+# absence specifically.
+apply_if_absent() {
+  local kind="$1" name="$2" file="$3" err
+  err="$(mktemp)"
+  if oc get "$kind" "$name" >/dev/null 2>"$err"; then
+    echo "$kind/$name already exists - leaving it as-is"
+  elif grep -qi 'not *found' "$err"; then
+    oc apply -f "$file"
+  else
+    echo "Cannot tell whether $kind/$name exists: $(cat "$err")" >&2
+    echo "Not applying - fix the access first." >&2
+  fi
+  rm -f "$err"
+}
+
+apply_if_absent uiplugin monitoring manifests/06a-ui-plugin.yaml
+apply_if_absent persesglobaldatasource thanos-querier-global-datasource \
+  manifests/06b-perses-datasource.yaml
+```
+
+This step also needs user workload monitoring enabled on the cluster, which
+means merging one key into the shared `cluster-monitoring-config` rather
+than overwriting it. The procedure, including what to check before you
+change anything, is in
+[docs/guide-setup.md, Step 8a](docs/guide-setup.md#8a-enable-user-workload-monitoring).
+The Ansible path and `scripts/setup-all.sh` already do all of this.
 
 ### 8. Verify All Components
 
 ```bash
 bash scripts/verify.sh
 ```
+
+### Testes de regressão sem cluster
+
+A suíte cobre os agentes, a auditoria, os manifestos e o verificador de
+métricas. Requer Python 3 e PyYAML; os testes de integração locais usam
+endereços de loopback. Execute a descoberta completa para incluir também
+as regressões de identidade e baseline:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+Esses testes não substituem a execução no OpenShift. Para conferir o
+caminho Target API → OpenTelemetry → Prometheus/Thanos, siga a
+[validação de observabilidade](docs/guide-validation-metrics.md).
+O verificador exige uma única instância exportadora estável, baseline
+para cada série esperada e identidade válida em todos os snapshots.
 
 ---
 
@@ -260,20 +384,25 @@ bash scripts/verify.sh
 │       ├── target_api/                # Deploy Target API (secured + unsecured)
 │       ├── llm_server/                # Deploy llama.cpp + Granite model
 │       ├── mcp_server/                # Deploy MCP Server (Helm)
-│       └── monitoring/                # Deploy OTel + Perses + alerts
+│       ├── monitoring/                # Deploy OTel + Perses + alerts
+│       └── preflight/                 # Refuse to overwrite objects the lab does not own
 ├── manifests/
 │   ├── 01-namespaces.yaml             # Namespace definitions
 │   ├── 02-keycloak.yaml               # RHBK Keycloak CR
 │   ├── 03-target-api.yaml             # Target API deployments + routes
 │   ├── 04-llm-server.yaml             # llama.cpp + Granite 4.2 3B
 │   ├── 05-mcp-server-values.yaml      # Helm values for MCP Server
-│   └── 06-monitoring.yaml             # OTel + Perses + PrometheusRule
+│   ├── 06-monitoring.yaml             # OTel + dashboard + PrometheusRule
+│   ├── 06a-ui-plugin.yaml             # UIPlugin (cluster-scoped, shared)
+│   └── 06b-perses-datasource.yaml     # Perses datasource (cluster-scoped, shared)
+├── tests/
+│   └── test_regression.py             # Parser and audit-trail regressions
 ├── scripts/
 │   ├── setup-all.sh                   # Full automated setup (bash)
 │   ├── setup-realm.sh                 # Keycloak realm configuration
 │   ├── demo.sh                        # Demo runner (all scenarios)
 │   ├── verify.sh                      # Verify all components
-│   └── cleanup.sh                     # Teardown all resources
+│   └── cleanup.sh                     # Teardown (wraps ansible/cleanup.yml)
 ├── agent/
 │   ├── agent.py                       # Simple REST agent (no LLM)
 │   ├── llm_agent.py                   # LLM-powered REST agent
@@ -347,13 +476,41 @@ bash scripts/verify.sh
 ## Cleanup
 
 ```bash
-# Delete all lab resources
-oc delete project agent-demo llm-serving mcp-server
+ansible-playbook ansible/cleanup.yml -i ansible/inventory/hosts.yml
+# or, equivalently:
+bash scripts/cleanup.sh
+```
 
-# Keycloak (optional - preserves for other demos)
-oc delete project keycloak
+Both run the same playbook. It removes only what carries the
+`app.kubernetes.io/created-by=agent-security-demo` label that deploy
+applied, and reports anything it left in place and why.
 
-# Remove operators via OperatorHub UI or:
+> **Why not `oc delete project agent-demo llm-serving mcp-server`.** Those
+> are ordinary project names. If one of them was already on this cluster -
+> or if someone else's workload shares a namespace with the demo - that
+> command deletes it and everything inside it, with no way back. Deploy
+> refuses to start on a name collision for the same reason (see
+> `ansible/roles/preflight`), which is what makes the label trustworthy at
+> cleanup time.
+
+To see what the lab owns before removing anything:
+
+```bash
+oc get all,pvc,secret,configmap,route -A \
+  -l app.kubernetes.io/created-by=agent-security-demo
+```
+
+The Keycloak namespace is kept by default, since the RHBK operator is
+usually installed there. Remove it by hand if you want it gone:
+`oc delete project keycloak`.
+
+**Operators are shared infrastructure.** RHBK, Red Hat build of
+OpenTelemetry and the Cluster Observability Operator are cluster-wide and
+may be serving workloads that have nothing to do with this demo. Cleanup
+deliberately leaves them installed. Remove them only if you installed them
+for this lab and know nothing else depends on them:
+
+```bash
 # oc delete subscription rhbk-operator -n keycloak
 # oc delete subscription opentelemetry-product -n openshift-opentelemetry-operator
 # oc delete subscription cluster-observability-operator -n openshift-operators

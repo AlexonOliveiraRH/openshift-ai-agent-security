@@ -1,0 +1,57 @@
+---
+# Every named object this lab creates, in one place.
+#
+# Two readers consume this file and they must agree, so neither owns it:
+#   - ansible/roles/preflight  and  ansible/cleanup.yml
+#   - scripts/setup-all.sh     and  scripts/cleanup.sh (via Ansible)
+#
+# Why it exists. "agent-demo", "llm-models", "hf-token" and
+# "target-api-secured" are ordinary names. Another workload on the same
+# cluster may already use one of them. If the lab provisions on top of it,
+# `oc apply` stamps the ownership label onto an object the lab did not
+# create - and cleanup then has every reason to delete it. Checking the
+# label on the way out is not enough; the collision has to be refused on
+# the way in. That check needs a list, and a second copy of the list would
+# eventually disagree with the first.
+#
+# Format is deliberately rigid: one object per line, exactly these four
+# keys, in this order. scripts/setup-all.sh parses it with sed, so do not
+# reflow entries across lines or add Jinja here.
+#
+# Namespace names are literal. Changing ns_* in
+# ansible/inventory/group_vars/all.yml without changing them here is caught
+# by the preflight role, which refuses to run on a mismatch.
+
+lab_objects:
+  - { kind: Namespace, api: v1, ns: "", name: keycloak }
+  - { kind: Namespace, api: v1, ns: "", name: agent-demo }
+  - { kind: Namespace, api: v1, ns: "", name: llm-serving }
+  - { kind: Namespace, api: v1, ns: "", name: mcp-server }
+  - { kind: Keycloak, api: k8s.keycloak.org/v2beta1, ns: "keycloak", name: keycloak }
+  - { kind: ConfigMap, api: v1, ns: "agent-demo", name: target-api-code }
+  - { kind: Deployment, api: apps/v1, ns: "agent-demo", name: target-api-unsecured }
+  - { kind: Deployment, api: apps/v1, ns: "agent-demo", name: target-api-secured }
+  - { kind: Service, api: v1, ns: "agent-demo", name: target-api-unsecured }
+  - { kind: Service, api: v1, ns: "agent-demo", name: target-api-secured }
+  - { kind: Route, api: route.openshift.io/v1, ns: "agent-demo", name: target-api-unsecured }
+  - { kind: Route, api: route.openshift.io/v1, ns: "agent-demo", name: target-api-secured }
+  - { kind: OpenTelemetryCollector, api: opentelemetry.io/v1beta1, ns: "agent-demo", name: otel-collector }
+  - { kind: ServiceMonitor, api: monitoring.coreos.com/v1, ns: "agent-demo", name: otel-collector-monitor }
+  - { kind: PrometheusRule, api: monitoring.coreos.com/v1, ns: "agent-demo", name: agent-security-alerts }
+  - { kind: PersesDashboard, api: perses.dev/v1alpha2, ns: "agent-demo", name: agent-security }
+  - { kind: PersistentVolumeClaim, api: v1, ns: "llm-serving", name: llm-models }
+  - { kind: Secret, api: v1, ns: "llm-serving", name: hf-token }
+  - { kind: Deployment, api: apps/v1, ns: "llm-serving", name: llm-server }
+  - { kind: Service, api: v1, ns: "llm-serving", name: llm-server }
+  - { kind: Route, api: route.openshift.io/v1, ns: "llm-serving", name: llm-server }
+  - { kind: Route, api: route.openshift.io/v1, ns: "mcp-server", name: mcp-server }
+
+# The MCP server itself is a Helm release. Helm records its own release
+# ownership, so `helm uninstall` already removes only what it installed -
+# it does not need an entry here. Only the Route the lab adds on top does.
+#
+# UIPlugin, PersesGlobalDatasource and openshift-monitoring's
+# cluster-monitoring-config are cluster-scoped and legitimately shared.
+# They are handled separately, in the monitoring role and in cleanup.yml,
+# because "shared" means the lab uses an existing one rather than refusing
+# to start.

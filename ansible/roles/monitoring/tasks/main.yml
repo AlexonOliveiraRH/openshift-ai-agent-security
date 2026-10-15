@@ -1,5 +1,27 @@
 ---
-- name: Enable user workload monitoring
+# cluster-monitoring-config is a shared, cluster-wide object. Writing a
+# literal data.config.yaml replaces whatever the cluster already had -
+# Prometheus retention, Alertmanager settings, node placement. Read it
+# first and merge, so the lab only adds the one key it needs.
+- name: Read the existing cluster monitoring config
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: ConfigMap
+    name: cluster-monitoring-config
+    namespace: openshift-monitoring
+  register: cmo_existing
+  when: enable_user_workload_monitoring | bool
+
+- name: Record whether the lab is creating this ConfigMap
+  ansible.builtin.set_fact:
+    cmo_preexisting: "{{ (cmo_existing.resources | default([]) | length) > 0 }}"
+  when: enable_user_workload_monitoring | bool
+
+- name: Enable user workload monitoring, preserving any existing settings
+  vars:
+    cmo_current: >-
+      {{ (cmo_existing.resources[0].data['config.yaml']
+          | default('', true) | from_yaml) | default({}, true) }}
   kubernetes.core.k8s:
     state: present
     definition:
@@ -8,15 +30,73 @@
       metadata:
         name: cluster-monitoring-config
         namespace: openshift-monitoring
+        labels: >-
+          {{ {} if cmo_preexisting
+             else {'app.kubernetes.io/created-by': 'agent-security-demo'} }}
       data:
-        config.yaml: |
-          enableUserWorkload: true
+        config.yaml: "{{ cmo_current | combine({'enableUserWorkload': true}) | to_nice_yaml }}"
+  when: enable_user_workload_monitoring | bool
+
+- name: Report what happened to the shared monitoring config
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'cluster-monitoring-config already existed; enableUserWorkload was
+          merged into it and the rest was left untouched. Cleanup will not
+          delete it.'
+         if cmo_preexisting else
+         'cluster-monitoring-config did not exist; the lab created it and
+          labelled it, so cleanup can remove it.' }}
   when: enable_user_workload_monitoring | bool
 
 - name: Apply monitoring manifest
   kubernetes.core.k8s:
     state: present
     src: "{{ playbook_dir }}/../manifests/06-monitoring.yaml"
+
+# UIPlugin and PersesGlobalDatasource are cluster-scoped and shareable.
+# If one already exists it belongs to someone else - leave it alone rather
+# than reconfiguring a cluster-wide object, and say so.
+- name: Look for pre-existing shared observability objects
+  kubernetes.core.k8s_info:
+    api_version: "{{ item.api }}"
+    kind: "{{ item.kind }}"
+    name: "{{ item.name }}"
+  loop:
+    - api: observability.openshift.io/v1alpha1
+      kind: UIPlugin
+      name: monitoring
+      file: 06a-ui-plugin.yaml
+    - api: perses.dev/v1alpha2
+      kind: PersesGlobalDatasource
+      name: thanos-querier-global-datasource
+      file: 06b-perses-datasource.yaml
+  loop_control:
+    label: "{{ item.kind }}/{{ item.name }}"
+  register: shared_objects
+
+- name: Create the shared objects the lab needs, only when absent
+  kubernetes.core.k8s:
+    state: present
+    src: "{{ playbook_dir }}/../manifests/{{ item.item.file }}"
+  loop: "{{ shared_objects.results }}"
+  loop_control:
+    label: "{{ item.item.kind }}/{{ item.item.name }}"
+  when: (item.resources | default([]) | length) == 0
+
+- name: Report shared objects that were left as they were
+  ansible.builtin.debug:
+    msg: >-
+      {{ item.item.kind }}/{{ item.item.name }}
+      {{ 'was created by a previous run of this lab and will be removed by
+          cleanup.'
+         if (item.resources[0].metadata.labels | default({}))
+              ['app.kubernetes.io/created-by'] | default('') == 'agent-security-demo'
+         else 'already existed on this cluster and was not modified. The lab
+               will use it as-is, and cleanup will not remove it.' }}
+  loop: "{{ shared_objects.results }}"
+  loop_control:
+    label: "{{ item.item.kind }}/{{ item.item.name }}"
+  when: (item.resources | default([]) | length) > 0
 
 - name: Wait for OTel Collector deployment
   kubernetes.core.k8s_info:

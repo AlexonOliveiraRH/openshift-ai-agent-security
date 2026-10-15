@@ -40,6 +40,8 @@
 apiVersion: opentelemetry.io/v1beta1
 kind: OpenTelemetryCollector
 metadata:
+  labels:
+    app.kubernetes.io/created-by: agent-security-demo
   name: otel-collector
   namespace: agent-demo
 spec:
@@ -69,13 +71,26 @@ metadata:
   name: otel-collector-monitor
   namespace: agent-demo
   labels:
+    app.kubernetes.io/created-by: agent-security-demo
     app: otel-collector
 spec:
   selector:
     matchLabels:
+      # Two Services carry this name label - the normal one and the
+      # headless one the operator also creates. Scraping both would
+      # count every sample twice, so pin the service type as well.
       app.kubernetes.io/name: otel-collector-collector
+      operator.opentelemetry.io/collector-service-type: base
   endpoints:
-    - port: monitoring
+    # `port` is the *name* of a port on the selected Service. The
+    # Services this selector matches expose otlp-http:4318 and
+    # prometheus:8889; the name "monitoring" belongs to a different
+    # Service (otel-collector-collector-monitoring:8888), which carries
+    # the collector's own internal telemetry and which this selector
+    # does not match. The result was a ServiceMonitor that matched
+    # Services without the port it asked for - nothing was ever scraped,
+    # and the application counters on 8889 never reached Prometheus.
+    - port: prometheus
       interval: 10s
 ---
 # PrometheusRule - alerts for agent security events
@@ -86,6 +101,7 @@ metadata:
   name: agent-security-alerts
   namespace: agent-demo
   labels:
+    app.kubernetes.io/created-by: agent-security-demo
     app: agent-security
 spec:
   groups:
@@ -128,50 +144,13 @@ spec:
             summary: "High rate of scope violations"
             description: "More than 5 scope violations detected in the last 15 minutes. Total: {{ $value }}. This may indicate an agent misconfiguration or an attack."
 ---
-# UIPlugin - enables Perses dashboard visualization in the OpenShift console
-# The Monitoring type UIPlugin is GA (api-support: GeneralAvailability)
-# Doc: https://developers.redhat.com/articles/2026/07/07/manage-observability-red-hat-build-perses
-apiVersion: observability.openshift.io/v1alpha1
-kind: UIPlugin
-metadata:
-  name: monitoring
-spec:
-  type: Monitoring
-  monitoring:
-    perses:
-      enabled: true
----
-# PersesGlobalDatasource - connects Perses to the cluster's Thanos Querier
-# The TLS secret is auto-created by the operator from the service certificate
-apiVersion: perses.dev/v1alpha2
-kind: PersesGlobalDatasource
-metadata:
-  name: thanos-querier-global-datasource
-spec:
-  config:
-    display:
-      name: "Thanos Querier Global Datasource"
-    default: true
-    plugin:
-      kind: "PrometheusDatasource"
-      spec:
-        proxy:
-          kind: HTTPProxy
-          spec:
-            url: https://thanos-querier.openshift-monitoring.svc.cluster.local:9091
-            secret: thanos-querier-global-datasource-secret
-  client:
-    tls:
-      enable: true
-      caCert:
-        type: file
-        certPath: /ca/service-ca.crt
----
 # PersesDashboard - Agent Security metrics dashboard
 # Displays authorization decisions, scope violations, and agent activity
 apiVersion: perses.dev/v1alpha2
 kind: PersesDashboard
 metadata:
+  labels:
+    app.kubernetes.io/created-by: agent-security-demo
   name: agent-security
   namespace: agent-demo
 spec:

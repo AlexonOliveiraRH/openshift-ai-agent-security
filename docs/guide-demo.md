@@ -1,5 +1,23 @@
 # Demo Execution Guide
 
+> **The MCP scenarios do not run against the chart this lab deploys.**
+> `kubernetes-mcp-server` 0.1.0 exposes the Kubernetes API - `pods_list`,
+> `resources_get`, `namespaces_list` and 16 more. It does not implement
+> `list_deployments`, `list_secrets` or `get_audit_log`, which is what
+> `agent/mcp_llm_agent.py` calls. Verified against the deployed server on
+> 15 October 2026.
+>
+> The agent detects this after `tools/list` and reports `INCONCLUSIVE`
+> (exit 2) rather than calling tools that are not there. `scripts/demo.sh`
+> exits 2 when an MCP scenario is skipped.
+>
+> The REST scenarios - `agent/agent.py` and `agent/llm_agent.py` - are
+> unaffected and demonstrate the authorization story end to end. Closing
+> the MCP gap is an open architecture decision, not a bug fix: it needs
+> either a small MCP server that fronts the Target API with those three
+> tools, or dropping MCP from the demo.
+
+
 ## Summit Connect 2026 - Live Demo Walkthrough
 
 This guide covers the exact commands and talking points for running the
@@ -26,10 +44,13 @@ export KEYCLOAK_URL="https://keycloak-keycloak.apps.example.com"
 export DEPLOY_SECRET="deployment-agent-secret"
 export ADMIN_SECRET="admin-agent-secret"
 
-# LLM (internal service - use from within cluster or via route)
-export LLM_URL="http://llm-server.llm-serving.svc.cluster.local:8080"
-# Or via route:
-# export LLM_URL="https://llm-server-llm-serving.apps.example.com"
+# LLM. The in-cluster Service DNS only resolves from inside the
+# cluster; these commands run on your machine, so use the Route. Read
+# it from the Route itself rather than assembling it from a variable
+# the shell may not have - ${CLUSTER_DOMAIN} empty yields
+# "https://llm-server-llm-serving." and fails at call time.
+export LLM_URL="https://$(oc get route llm-server -n llm-serving \
+  -o jsonpath='{.spec.host}')"
 ```
 
 ---
@@ -250,6 +271,12 @@ decisions and violation trends increasing as scenarios are executed.*
 Kubernetes CR that you can version-control and deploy with GitOps."
 
 ### Generate More Metrics
+
+Antes de apresentar os gráficos, execute a
+[validação de observabilidade](guide-validation-metrics.md). Contadores
+visíveis ou crescentes no dashboard, isoladamente, não comprovam que o
+tráfego desta execução percorreu o pipeline. O procedimento exige baseline
+completo e uma única instância estável, sem somar processos antigos e novos.
 
 Run all scenarios in sequence to populate the views:
 

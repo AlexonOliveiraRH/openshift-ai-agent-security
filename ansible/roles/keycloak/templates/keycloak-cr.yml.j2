@@ -1,6 +1,8 @@
 apiVersion: k8s.keycloak.org/v2beta1
 kind: Keycloak
 metadata:
+  labels:
+    app.kubernetes.io/created-by: {{ lab_owner_label }}
   name: keycloak
   namespace: {{ ns_keycloak }}
 spec:

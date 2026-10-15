@@ -24,6 +24,10 @@ admin_agent_secret: "admin-agent-secret"
 target_api_image: "quay.io/alexonoliveira/target-api:latest"
 
 # LLM Server
+# Must match the container memory request in manifests/04-llm-server.yaml.
+# Preflight compares the two and refuses to run if they disagree, so this
+# variable cannot quietly describe something the deployment does not do.
+llm_server_memory_request: "4Gi"
 hf_token: "{{ lookup('env', 'HF_TOKEN') | default('', true) }}"
 llm_model_url: "https://huggingface.co/bartowski/granite-4.2-3b-GGUF/resolve/main/granite-4.2-3b-Q4_K_M.gguf"
 llm_model_filename: "granite-4.2-3b-instruct-Q4_K_M.gguf"
@@ -40,3 +44,11 @@ validate_certs: false
 
 # Timeouts (seconds)
 wait_timeout: 300
+
+# Ownership marker. Deploy stamps it on everything it creates; cleanup only
+# removes objects that carry it. A name alone does not prove ownership -
+# another workload may already use one of these names on this cluster.
+lab_owner_label: agent-security-demo
+
+# The inventory of named objects lives in manifests/lab-objects.yml, shared
+# with the Bash path so the two cannot disagree. The preflight role loads it.

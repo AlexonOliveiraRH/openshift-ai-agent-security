@@ -36,13 +36,25 @@ check "agent-demo namespace" "oc get ns agent-demo"
 check "llm-serving namespace" "oc get ns llm-serving"
 check "mcp-server namespace" "oc get ns mcp-server"
 
-echo -e "\n${BOLD}Pods (Running):${RESET}"
-check "Keycloak pod" "oc get pods -n keycloak -l app=keycloak --field-selector=status.phase=Running -o name 2>/dev/null | grep -q . || oc get pods -n keycloak -l app.kubernetes.io/name=keycloak --field-selector=status.phase=Running -o name | grep -q ."
-check "Target API unsecured" "oc get pods -n agent-demo -l app=target-api-unsecured --field-selector=status.phase=Running -o name | grep -q ."
-check "Target API secured" "oc get pods -n agent-demo -l app=target-api-secured --field-selector=status.phase=Running -o name | grep -q ."
-check "LLM server" "oc get pods -n llm-serving -l app=llm-server --field-selector=status.phase=Running -o name | grep -q ."
-check "MCP server" "oc get pods -n mcp-server -o name | grep -q ."
-check "OTel Collector" "oc get pods -n agent-demo -l app.kubernetes.io/name=otel-collector-collector -o name | grep -q ."
+# A pod in phase Running is not necessarily serving: a failing readiness
+# probe keeps it Running while it is removed from the Service endpoints.
+# Require the Ready condition, which is what a caller actually depends on.
+pods_ready() {
+  local ns="$1" sel="$2"
+  local args=(-n "$ns" --field-selector=status.phase=Running)
+  [ -n "$sel" ] && args+=(-l "$sel")
+  oc get pods "${args[@]}" \
+    -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' \
+    2>/dev/null | grep -q '^True$'
+}
+
+echo -e "\n${BOLD}Pods (Ready):${RESET}"
+check "Keycloak pod" "pods_ready keycloak app=keycloak || pods_ready keycloak app.kubernetes.io/name=keycloak"
+check "Target API unsecured" "pods_ready agent-demo app=target-api-unsecured"
+check "Target API secured" "pods_ready agent-demo app=target-api-secured"
+check "LLM server" "pods_ready llm-serving app=llm-server"
+check "MCP server" "pods_ready mcp-server ''"
+check "OTel Collector" "pods_ready agent-demo app.kubernetes.io/name=otel-collector-collector"
 
 echo -e "\n${BOLD}Routes:${RESET}"
 check "Keycloak route" "oc get route -n keycloak -o name | grep -q ."
@@ -61,11 +73,11 @@ echo -e "\n${BOLD}RHBK Configuration:${RESET}"
 check "Agents realm exists" "curl -sk https://keycloak-keycloak.${CLUSTER_DOMAIN}/realms/agents | grep -q agents"
 
 echo -e "\n${BOLD}Monitoring:${RESET}"
-check "OTel Collector pod" "oc get pods -n agent-demo -l app.kubernetes.io/name=otel-collector-collector -o name | grep -q ."
+check "OTel Collector pod" "pods_ready agent-demo app.kubernetes.io/name=otel-collector-collector"
 check "ServiceMonitor exists" "oc get servicemonitor otel-collector-monitor -n agent-demo -o name"
 check "PrometheusRule exists" "oc get prometheusrule agent-security-alerts -n agent-demo -o name"
 check "UIPlugin monitoring" "oc get uiplugin monitoring -o jsonpath='{.status.conditions[?(@.type==\"Available\")].status}' | grep -q True"
-check "Perses server" "oc get pods -n openshift-operators -l app.kubernetes.io/name=perses --field-selector=status.phase=Running -o name | grep -q ."
+check "Perses server" "pods_ready openshift-operators app.kubernetes.io/name=perses"
 check "PersesGlobalDatasource" "oc get persesglobaldatasource thanos-querier-global-datasource -o jsonpath='{.status.conditions[?(@.type==\"Available\")].status}' | grep -q True"
 check "PersesDashboard available" "oc get persesdashboard agent-security -n agent-demo -o jsonpath='{.status.conditions[?(@.type==\"Available\")].status}' | grep -q True"
 
@@ -78,5 +90,10 @@ if [ "$FAIL" -gt 0 ]; then
   echo -e "For troubleshooting, see: lab/docs/guide-troubleshooting.md"
   exit 1
 else
-  echo -e "\n${GREEN}${BOLD}All checks passed! Demo environment is ready.${RESET}"
+  echo -e "\n${GREEN}${BOLD}All resource checks passed.${RESET}"
+  echo -e "The components are deployed and their endpoints answer. That is"
+  echo -e "not the same as a working demo: none of these checks looks at"
+  echo -e "traffic. To establish that, from the repository root:"
+  echo -e "\n    python3 scripts/verify_metrics.py"
+  echo -e "    bash scripts/demo.sh --simple all\n"
 fi

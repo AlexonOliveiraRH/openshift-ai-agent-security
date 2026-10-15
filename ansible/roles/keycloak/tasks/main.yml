@@ -58,6 +58,9 @@
     name: keycloak-initial-admin
     namespace: "{{ ns_keycloak }}"
   register: kc_admin_secret
+  # The registered value is the Secret itself; without this a -v run prints
+  # the admin password to the terminal and into any Ansible log.
+  no_log: true
   when: keycloak_admin_user | length == 0 or keycloak_admin_pass | length == 0
 
 - name: Set Keycloak admin credentials from secret
@@ -67,6 +70,7 @@
   when:
     - kc_admin_secret is not skipped
     - kc_admin_secret.resources | length > 0
+  no_log: true
 
 - name: Set keycloak_url fact
   ansible.builtin.set_fact:

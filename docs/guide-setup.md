@@ -68,11 +68,45 @@ Follow the steps below to deploy each component manually.
 
 ## Step 1: Create Namespaces
 
+> **Do not apply the manifest blindly.** `manifests/01-namespaces.yaml`
+> carries `app.kubernetes.io/created-by: agent-security-demo`, and `oc
+> apply` adds labels to objects that already exist. Applying it over a
+> project that was already on the cluster marks it as the lab's - and
+> cleanup deletes namespaces carrying that label, along with everything
+> inside them. Create only the ones that are missing:
+
 ```bash
-oc apply -f manifests/01-namespaces.yaml
+for NS in keycloak agent-demo llm-serving mcp-server; do
+  ERR="$(mktemp)"
+  if oc get namespace "$NS" >/dev/null 2>"$ERR"; then
+    echo "$NS already exists - deploying into it; cleanup will not remove it"
+  elif ! grep -qi 'not *found' "$ERR"; then
+    # A failed query is not an absent namespace. Labelling on a guess is
+    # how a project that was already there gets marked as the lab's - and
+    # cleanup deletes what carries that label.
+    echo "Could not determine whether $NS exists: $(cat "$ERR")" >&2
+    echo "Stopping - fix the access first." >&2
+    rm -f "$ERR"; break
+  else
+    # Label only after the create actually succeeded. If it comes back
+    # AlreadyExists, the namespace was someone else's all along.
+    if oc create namespace "$NS"; then
+      oc label namespace "$NS" \
+        app.kubernetes.io/part-of=agent-security-demo \
+        app.kubernetes.io/created-by=agent-security-demo
+    else
+      echo "$NS could not be created - not labelling it" >&2
+    fi
+  fi
+  rm -f "$ERR"
+done
 ```
 
-This creates four namespaces:
+This is what `scripts/setup-all.sh` and the `namespaces` Ansible role do.
+Use `oc apply -f manifests/01-namespaces.yaml` only on a cluster where you
+know none of these four names is taken.
+
+The four namespaces are:
 - `keycloak` - RHBK identity provider
 - `agent-demo` - Target API and monitoring
 - `llm-serving` - LLM inference server
@@ -159,7 +193,7 @@ oc wait --for=condition=Ready keycloak/keycloak -n keycloak --timeout=300s
 ```bash
 oc get keycloak -n keycloak
 oc get pods -n keycloak
-oc get route keycloak -n keycloak
+oc get route -n keycloak
 
 # Get admin credentials
 ADMIN_USER=$(oc get secret keycloak-initial-admin -n keycloak -o jsonpath='{.data.username}' | base64 -d)
@@ -167,7 +201,18 @@ ADMIN_PASS=$(oc get secret keycloak-initial-admin -n keycloak -o jsonpath='{.dat
 echo "Admin: $ADMIN_USER / $ADMIN_PASS"
 
 # Test Keycloak accessibility
-KC_URL="https://$(oc get route keycloak -n keycloak -o jsonpath='{.spec.host}')"
+# The RHBK operator names this Route itself (keycloak-ingress-xxxxx),
+# so look it up by its host rather than by a name the lab does not
+# choose. Taking `oc get route keycloak` on faith exported
+# KEYCLOAK_URL="https://" and broke setup-realm.sh's own detection.
+KC_HOST="$(oc get route -n keycloak \
+  -o jsonpath='{range .items[?(@.spec.host)]}{.spec.host}{"\n"}{end}' \
+  | grep '^keycloak-' | head -1)"
+if [ -z "$KC_HOST" ]; then
+  echo "No Keycloak Route found in the keycloak namespace." >&2
+  return 2>/dev/null || exit 1
+fi
+KC_URL="https://$KC_HOST"
 curl -sk "$KC_URL/realms/master" | python3 -c "import sys,json; print(json.load(sys.stdin)['realm'])"
 # Should print: master
 ```
@@ -184,7 +229,17 @@ The `setup-realm.sh` script creates the `agents` realm with:
 - Audience protocol mappers (required since RHBK 26.6.2)
 
 ```bash
-export KEYCLOAK_URL="https://$(oc get route keycloak -n keycloak -o jsonpath='{.spec.host}')"
+KC_HOST="$(oc get route -n keycloak \
+  -o jsonpath='{range .items[?(@.spec.host)]}{.spec.host}{"\n"}{end}' \
+  | grep '^keycloak-' | head -1)"
+# Warning and carrying on exported KEYCLOAK_URL="https://" - exactly
+# the broken value the lookup was added to avoid. Stop instead.
+if [ -z "$KC_HOST" ]; then
+  echo "No Keycloak Route found in the keycloak namespace." >&2
+  echo "Is the Keycloak CR ready? oc get keycloak -n keycloak" >&2
+  return 2>/dev/null || exit 1
+fi
+export KEYCLOAK_URL="https://$KC_HOST"
 export ADMIN_USER="$(oc get secret keycloak-initial-admin -n keycloak -o jsonpath='{.data.username}' | base64 -d)"
 export ADMIN_PASS="$(oc get secret keycloak-initial-admin -n keycloak -o jsonpath='{.data.password}' | base64 -d)"
 
@@ -256,9 +311,18 @@ The LLM server uses llama.cpp to serve IBM Granite 4.2 3B (Q4_K_M quantized,
 ### 6a. Create HuggingFace Token Secret
 
 ```bash
-oc create secret generic hf-token \
-  --from-literal=token=$HF_TOKEN \
-  -n llm-serving
+# Label only on a successful create. If this comes back AlreadyExists,
+# the Secret is someone else's, and labelling it would hand it to
+# cleanup. Everything the lab creates carries the label; preflight
+# refuses an unlabelled object with one of the lab's names next run.
+if oc create secret generic hf-token \
+     --from-literal=token=$HF_TOKEN \
+     -n llm-serving; then
+  oc label secret hf-token -n llm-serving \
+    app.kubernetes.io/created-by=agent-security-demo
+else
+  echo "hf-token already exists and was not created here - not labelling it." >&2
+fi
 ```
 
 ### 6b. Deploy llama.cpp Server
@@ -311,20 +375,52 @@ AVX-512). This is adequate for a 20-minute demo.
 
 The Red Hat Kubernetes MCP Server is deployed via Helm from the official chart.
 
+> **Check for an existing release first.** `helm install` on a release
+> name that is already taken fails, but `helm upgrade` would quietly take
+> over someone else's release - and cleanup uninstalls releases marked as
+> the lab's. Establish ownership deliberately:
+
 ```bash
-helm install mcp-server \
-  oci://ghcr.io/containers/charts/kubernetes-mcp-server \
-  --version 0.1.0 \
-  -n mcp-server \
-  -f manifests/05-mcp-server-values.yaml
+# Printing a warning and carrying on is not a guard: the labelling below
+# would then mark somebody else's release as the lab's, and cleanup
+# uninstalls what carries that label. Stop instead.
+ERR="$(mktemp)"
+if oc get secret -n mcp-server -l owner=helm,name=mcp-server \
+     -o name 2>"$ERR" | grep -q .; then
+  echo "A Helm release named mcp-server already exists in this namespace." >&2
+  echo "Remove it, or point the lab at a different namespace. Not labelling" >&2
+  echo "it: cleanup deletes what carries the lab's label." >&2
+elif [ -s "$ERR" ] && ! grep -qi 'not *found' "$ERR"; then
+  echo "Could not check for an existing release: $(cat "$ERR")" >&2
+  echo "Stopping - fix the access first." >&2
+else
+  if helm install mcp-server \
+       oci://ghcr.io/containers/charts/kubernetes-mcp-server \
+       --version 0.1.0 \
+       -n mcp-server \
+       -f manifests/05-mcp-server-values.yaml; then
+    # Label only the release this command just installed.
+    for REL in $(oc get secret -n mcp-server -l owner=helm,name=mcp-server -o name); do
+      oc label -n mcp-server "$REL" \
+        app.kubernetes.io/created-by=agent-security-demo --overwrite
+    done
+  fi
+fi
+rm -f "$ERR"
 ```
 
-After Helm deploys the chart, create a Route:
+After Helm deploys the chart, create a Route and label it:
 
 ```bash
 # Get the actual service name (Helm may prepend the release name)
 SVC_NAME=$(oc get svc -n mcp-server -o jsonpath='{.items[0].metadata.name}')
-oc create route edge mcp-server --service=$SVC_NAME -n mcp-server
+# Again, label only what this command created.
+if oc create route edge mcp-server --service=$SVC_NAME -n mcp-server; then
+  oc label route mcp-server -n mcp-server \
+    app.kubernetes.io/created-by=agent-security-demo
+else
+  echo "A Route named mcp-server already exists - not labelling it." >&2
+fi
 ```
 
 **Verify:**
@@ -354,25 +450,150 @@ Components deployed:
 
 ### 8a. Enable User Workload Monitoring
 
+> **This edits a shared, cluster-wide object.** `cluster-monitoring-config`
+> may already carry Prometheus retention, Alertmanager settings or node
+> placement for this cluster. Writing a literal `data.config.yaml` discards
+> all of it.
+
+**First, look at what is there.** Run this before you change anything:
+
 ```bash
-oc apply -f - <<EOF
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: cluster-monitoring-config
-  namespace: openshift-monitoring
-data:
-  config.yaml: |
-    enableUserWorkload: true
-EOF
+oc get cm cluster-monitoring-config -n openshift-monitoring \
+  -o jsonpath='{.data.config\.yaml}'
+```
+
+Three outcomes, and they are not the same thing:
+
+| What you see | What it means |
+|---|---|
+| `Error ... "cluster-monitoring-config" not found` | The object does not exist. You will create it - set `CMO_EXISTED=no` before continuing. |
+| Some YAML | It exists and holds settings you must keep. |
+| Any other error (connection, forbidden) | You do not know what is there. **Stop** - fix the access first. A failed read is not an empty config, and treating it as one is how the existing settings get destroyed. |
+
+**Then add the single key, keeping the rest.** This goes through a YAML
+parser. Line-based editing looks sufficient because `enableUserWorkload`
+is a top-level key, but it only works on block-style mappings: a config
+written in flow style - `{}` or `{prometheusK8s: {retention: 15d}}`, both
+valid - becomes
+
+```yaml
+{}
+enableUserWorkload: true
+```
+
+which is not YAML at all, and the edit reports success. `PyYAML` is
+required for this step:
+
+```bash
+python3 -c "import yaml" || { echo "pip install PyYAML" >&2; exit 1; }
+
+CMO_FILE="$(mktemp)"
+CMO_ERR="$(mktemp)"
+
+# Read and check separately. Piping `oc` into the parser hides its exit
+# code: a 403 produced empty input, the parser happily emitted a config
+# containing only enableUserWorkload, and applying that discards
+# everything the cluster had.
+if CMO_CURRENT="$(oc get cm cluster-monitoring-config -n openshift-monitoring \
+      -o jsonpath='{.data.config\.yaml}' 2>"$CMO_ERR")"; then
+  CMO_EXISTED=yes
+elif grep -qi 'not *found' "$CMO_ERR"; then
+  CMO_EXISTED=no
+  CMO_CURRENT=""
+else
+  echo "Cannot read cluster-monitoring-config: $(cat "$CMO_ERR")" >&2
+  echo "Stop here - writing it blind would discard the existing settings." >&2
+  rm -f "$CMO_FILE" "$CMO_ERR"
+  return 2>/dev/null || exit 1
+fi
+rm -f "$CMO_ERR"
+
+printf '%s' "$CMO_CURRENT" \
+  | python3 -c '
+import sys, yaml
+
+current = yaml.safe_load(sys.stdin.read())
+if current is None:
+    current = {}
+if not isinstance(current, dict):
+    sys.exit(f"existing config.yaml is a {type(current).__name__}, not a mapping")
+
+current["enableUserWorkload"] = True
+rendered = yaml.safe_dump(current, default_flow_style=False, sort_keys=False)
+
+# Read back what is about to be written: a merge that loses a key, or
+# that the parser cannot read, must not reach the cluster.
+assert yaml.safe_load(rendered) == current, "merged config did not round-trip"
+sys.stdout.write(rendered)
+' > "$CMO_FILE" || { echo "merge failed - nothing was written" >&2; rm -f "$CMO_FILE"; }
+
+cat "$CMO_FILE"          # confirm your existing settings are still here
+```
+
+Only when that output looks right, apply it:
+
+```bash
+oc create configmap cluster-monitoring-config -n openshift-monitoring \
+  --from-file=config.yaml="$CMO_FILE" \
+  --dry-run=client -o yaml | oc apply -f -
+rm -f "$CMO_FILE"
+```
+
+> `CMO_EXISTED` above is set from the actual outcome of the read, not
+> from a guess: `yes` when the ConfigMap was there, `no` only on a
+> confirmed NotFound, and the block stops on anything else. The
+> scripted path (`scripts/setup-all.sh`) makes the same distinction.
+
+If the ConfigMap **did not exist before you started** - that is, the read
+in the first step returned NotFound - label it so cleanup can remove it:
+
+```bash
+# Only if $CMO_EXISTED is "no". Labelling a ConfigMap that was already
+# there marks the cluster's monitoring config as the lab's, and cleanup
+# deletes what carries that label. The condition is the whole point of
+# this step, not a formality.
+if [ "${CMO_EXISTED:-yes}" = "no" ]; then
+  oc label cm cluster-monitoring-config -n openshift-monitoring \
+    app.kubernetes.io/created-by=agent-security-demo
+else
+  echo "cluster-monitoring-config was already on this cluster - not labelling it."
+fi
 ```
 
 ### 8b. Deploy All Monitoring Resources
 
-The monitoring manifest deploys all components in one step:
+The namespace-scoped resources deploy in one step:
 
 ```bash
 oc apply -f manifests/06-monitoring.yaml
+```
+
+`UIPlugin` and `PersesGlobalDatasource` are cluster-scoped and shareable, so
+they live in their own files and are applied **only when absent** -
+reconfiguring an existing one would change a cluster-wide object that may
+belong to another workload:
+
+```bash
+# `oc get ... || oc apply ...` applies on any failure, a 403 or a
+# timeout included - so a query you were not allowed to make reads as
+# "it is not there" and the apply reconfigures a cluster-wide object.
+apply_if_absent() {
+  local kind="$1" name="$2" file="$3" err
+  err="$(mktemp)"
+  if oc get "$kind" "$name" >/dev/null 2>"$err"; then
+    echo "$kind/$name exists - leaving it as-is"
+  elif grep -qi 'not *found' "$err"; then
+    oc apply -f "$file"
+  else
+    echo "Cannot tell whether $kind/$name exists: $(cat "$err")" >&2
+    echo "Not applying - fix the access first." >&2
+  fi
+  rm -f "$err"
+}
+
+apply_if_absent uiplugin monitoring manifests/06a-ui-plugin.yaml
+apply_if_absent persesglobaldatasource thanos-querier-global-datasource \
+  manifests/06b-perses-datasource.yaml
 ```
 
 ### 8c. Wait for Resources
@@ -444,12 +665,23 @@ Run the verification script:
 bash scripts/verify.sh
 ```
 
+Essa etapa verifica recursos e endpoints. Para validar também o transporte
+das métricas, execute na raiz do repositório:
+
+```bash
+python3 scripts/verify_metrics.py
+```
+
+Veja os pré-requisitos, os critérios de aceitação e o diagnóstico de
+instâncias sobrepostas no [guia de validação](guide-validation-metrics.md).
+O modo `--compare` é diagnóstico e não pode ser usado como aprovação do lab.
+
 Or check manually:
 
 ```bash
 echo "=== Keycloak ==="
 oc get pods -n keycloak -o wide
-oc get route keycloak -n keycloak
+oc get route -n keycloak
 
 echo "=== Agent Demo ==="
 oc get pods -n agent-demo -o wide

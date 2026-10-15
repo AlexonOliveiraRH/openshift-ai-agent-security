@@ -8,6 +8,8 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
+  labels:
+    app.kubernetes.io/created-by: agent-security-demo
   name: llm-models
   namespace: llm-serving
 spec:
@@ -23,6 +25,7 @@ metadata:
   name: llm-server
   namespace: llm-serving
   labels:
+    app.kubernetes.io/created-by: agent-security-demo
     app: llm-server
 spec:
   replicas: 1
@@ -34,29 +37,164 @@ spec:
   template:
     metadata:
       labels:
+        app.kubernetes.io/created-by: agent-security-demo
         app: llm-server
     spec:
       initContainers:
         - name: download-model
-          image: registry.access.redhat.com/ubi9:latest
+          # python-312 rather than plain ubi9: the checksum metadata is
+          # JSON, and JSON is parsed with a parser. A regex over it
+          # depended on key order - a payload with "size" before "oid"
+          # produced no checksum and the run carried on unverified.
+          image: registry.access.redhat.com/ubi9/python-312:latest
           command:
             - /bin/bash
             - -c
             - |
               MODEL_PATH="/models/granite-4.2-3b-instruct-Q4_K_M.gguf"
+              set -euo pipefail
+
+              MODEL_PATH="/models/granite-4.2-3b-instruct-Q4_K_M.gguf"
+              # An air-gapped cluster can supply the checksum directly
+              # instead of reaching the metadata API.
+              EXPECTED_SHA256="${EXPECTED_SHA256:-}"
+              REPO="bartowski/granite-4.2-3b-GGUF"
+              FILE="granite-4.2-3b-Q4_K_M.gguf"
+              MODEL_URL="https://huggingface.co/${REPO}/resolve/main/${FILE}"
+              PART="${MODEL_PATH}.part"
+
+              # Integrity is checked against the checksum Hugging Face
+              # publishes for this exact file, fetched at run time rather
+              # than pinned here - a hardcoded hash goes stale the moment
+              # the repo is re-uploaded, and a stale hash fails every run.
+              #
+              # A size floor alone is not integrity. It catches an HTML
+              # error page and a connection cut mid-body, and nothing else:
+              # any 1.5 GB of garbage passed it.
+              # Fetch the published checksum. Retried, because a model
+              # accepted without verification is the failure this guards
+              # against - continuing unverified is not an option, so a
+              # transient API outage must be waited out rather than
+              # shrugged off.
+              EXPECTED_SHA="$EXPECTED_SHA256"
+              EXPECTED_SIZE=""
+              [ -n "$EXPECTED_SHA" ] && echo "Using the checksum supplied via EXPECTED_SHA256"
+              for ATTEMPT in 1 2 3 4 5; do
+                [ -n "$EXPECTED_SHA" ] && break
+                META="$(curl -sf --max-time 30 -X POST \
+                  "https://huggingface.co/api/models/${REPO}/paths-info/main" \
+                  -H 'Content-Type: application/json' \
+                  -d "{\"paths\":[\"${FILE}\"]}" || true)"
+                if [ -n "$META" ]; then
+                  PARSED="$(printf '%s' "$META" | python3 -c "import json,sys; d=json.load(sys.stdin); d=d if isinstance(d,list) else [d]; L=[(e or {}).get('lfs') or {} for e in d]; L=[l for l in L if l.get('oid') and l.get('size')]; print(L[0]['oid'], L[0]['size']) if L else sys.exit(1)" 2>/dev/null || true)"
+                  if [ -n "$PARSED" ]; then
+                    EXPECTED_SHA="${PARSED%% *}"
+                    EXPECTED_SIZE="${PARSED##* }"
+                    break
+                  fi
+                fi
+                echo "Attempt $ATTEMPT: could not read the model checksum; retrying..." >&2
+                sleep $((ATTEMPT * 10))
+              done
+
+              if [ -z "$EXPECTED_SHA" ]; then
+                echo "Could not obtain the published sha256 for ${FILE}." >&2
+                echo "Refusing to use a model whose integrity cannot be verified." >&2
+                echo "If this is an air-gapped cluster, place a verified copy at" >&2
+                echo "  $MODEL_PATH" >&2
+                echo "and set EXPECTED_SHA256 on this container to its checksum." >&2
+                exit 1
+              fi
+              echo "Expected sha256 $EXPECTED_SHA (${EXPECTED_SIZE} bytes)"
+
+              # One place decides whether a file on disk is acceptable, so
+              # a freshly downloaded file and a reused one are held to the
+              # same standard. Reusing a file that was never validated is
+              # how a truncated GGUF from an older run survived.
+              MIN_SIZE=1000000000
+              validate() {
+                local path="$1" size
+                size="$(stat -c %s "$path")"
+                if [ -n "$EXPECTED_SIZE" ] && [ "$size" != "$EXPECTED_SIZE" ]; then
+                  echo "  size is $size, expected $EXPECTED_SIZE" >&2
+                  return 1
+                fi
+                if [ "$size" -lt "$MIN_SIZE" ]; then
+                  echo "  size is $size, below the $MIN_SIZE floor" >&2
+                  return 1
+                fi
+                # Every GGUF begins with the four bytes "GGUF". Cheap, and
+                # it rejects an HTML page served with 200.
+                if [ "$(head -c 4 "$path")" != "GGUF" ]; then
+                  echo "  does not begin with the GGUF magic bytes" >&2
+                  return 1
+                fi
+                # No checksum, no verdict. The run aborts earlier if the
+                # checksum could not be obtained, so reaching here without
+                # one is a bug rather than a degraded mode.
+                if [ -z "$EXPECTED_SHA" ]; then
+                  echo "  no expected checksum available - refusing to validate" >&2
+                  return 1
+                fi
+                echo "  verifying sha256 (this takes a moment)..."
+                local actual
+                actual="$(sha256sum "$path" | cut -d' ' -f1)"
+                if [ "$actual" != "$EXPECTED_SHA" ]; then
+                  echo "  sha256 is $actual, expected $EXPECTED_SHA" >&2
+                  return 1
+                fi
+                echo "  sha256 matches"
+                return 0
+              }
+
               if [ -f "$MODEL_PATH" ]; then
-                echo "Model already downloaded at $MODEL_PATH"
-                exit 0
+                echo "Found an existing model at $MODEL_PATH; validating it"
+                if validate "$MODEL_PATH"; then
+                  echo "Model already present and valid"
+                  exit 0
+                fi
+                echo "Existing model failed validation. Discarding it." >&2
+                rm -f "$MODEL_PATH"
               fi
+
               echo "Downloading Granite 4.2 3B Instruct Q4_K_M..."
-              CURL_OPTS="-L -f --retry 3"
-              if [ -f /secrets/token ] && [ -s /secrets/token ]; then
-                CURL_OPTS="$CURL_OPTS -H \"Authorization: Bearer $(cat /secrets/token)\""
+
+              # The token goes into a curl config file, not onto the
+              # command line: an -H argument is readable in /proc and in
+              # `ps`, and routing it through `eval` would break on any
+              # shell metacharacter the token contains.
+              CONFIG="$(mktemp)"
+              chmod 600 "$CONFIG"
+              trap 'rm -f "$CONFIG"' EXIT
+              if [ -s /secrets/token ]; then
+                printf 'header = "Authorization: Bearer %s"\n' "$(cat /secrets/token)" > "$CONFIG"
+                echo "Using the HuggingFace token from the hf-token secret"
+              else
+                echo "No HuggingFace token supplied; downloading anonymously"
               fi
-              eval curl $CURL_OPTS \
-                -o "$MODEL_PATH" \
-                "https://huggingface.co/bartowski/granite-4.2-3b-GGUF/resolve/main/granite-4.2-3b-Q4_K_M.gguf"
-              ls -lh "$MODEL_PATH"
+
+              # Download to .part and rename only after validating, so a
+              # pod killed mid-download can never leave something at the
+              # final path that the next run would trust.
+              rm -f "$PART"
+              curl -L -f --retry 3 --retry-delay 5 --config "$CONFIG" \
+                -o "$PART" "$MODEL_URL"
+
+              if ! validate "$PART"; then
+                echo "The downloaded file did not validate. First bytes:" >&2
+                head -c 200 "$PART" >&2
+                rm -f "$PART"
+                exit 1
+              fi
+
+              mv "$PART" "$MODEL_PATH"
+              echo "Model ready at $MODEL_PATH"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
           volumeMounts:
             - name: models
               mountPath: /models
@@ -113,6 +251,7 @@ metadata:
   name: llm-server
   namespace: llm-serving
   labels:
+    app.kubernetes.io/created-by: agent-security-demo
     app: llm-server
 spec:
   selector:
@@ -125,6 +264,8 @@ spec:
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
+  labels:
+    app.kubernetes.io/created-by: agent-security-demo
   name: llm-server
   namespace: llm-serving
 spec:

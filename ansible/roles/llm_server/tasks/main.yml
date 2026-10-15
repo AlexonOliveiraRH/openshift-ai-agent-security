@@ -7,11 +7,15 @@
       kind: Secret
       metadata:
         name: hf-token
+        labels:
+          app.kubernetes.io/created-by: "{{ lab_owner_label }}"
         namespace: "{{ ns_llm_serving }}"
       type: Opaque
       data:
         token: "{{ hf_token | b64encode }}"
   when: hf_token | length > 0
+  # HF_TOKEN comes from the operator's environment, not from the repo.
+  no_log: true
 
 - name: Warn if HF_TOKEN is not set
   ansible.builtin.debug:

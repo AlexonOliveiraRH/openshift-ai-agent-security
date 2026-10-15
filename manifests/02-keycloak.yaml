@@ -11,6 +11,8 @@
 apiVersion: k8s.keycloak.org/v2beta1
 kind: Keycloak
 metadata:
+  labels:
+    app.kubernetes.io/created-by: agent-security-demo
   name: keycloak
   namespace: keycloak
 spec:

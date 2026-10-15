@@ -4,6 +4,7 @@ metadata:
   name: target-api-unsecured
   namespace: {{ ns_agent_demo }}
   labels:
+    app.kubernetes.io/created-by: {{ lab_owner_label }}
     app: target-api-unsecured
 spec:
   replicas: 1
@@ -13,11 +14,22 @@ spec:
   template:
     metadata:
       labels:
+        app.kubernetes.io/created-by: "{{ lab_owner_label }}"
         app: target-api-unsecured
     spec:
       containers:
         - name: target-api
           image: {{ target_api_image }}
+          resources:
+            # Without a request these pods are BestEffort: the scheduler
+            # places them anywhere and the kubelet evicts them first under
+            # memory pressure. That is a bad property for the two pods the
+            # talk demonstrates live.
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
           env:
             - name: REQUIRE_AUTH
               value: "false"
@@ -42,6 +54,7 @@ metadata:
   name: target-api-unsecured
   namespace: {{ ns_agent_demo }}
   labels:
+    app.kubernetes.io/created-by: {{ lab_owner_label }}
     app: target-api-unsecured
 spec:
   selector:
@@ -53,6 +66,8 @@ spec:
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
+  labels:
+    app.kubernetes.io/created-by: {{ lab_owner_label }}
   name: target-api-unsecured
   namespace: {{ ns_agent_demo }}
 spec:

@@ -309,7 +309,7 @@ When `ENABLE_OTEL=true`, the Target API emits two metrics via OTLP:
 | `agent_auth_requests` | Counter | `client_id`, `action`, `decision` | Authorization decisions (authorized/denied/unauthorized) |
 | `agent_scope_violations` | Counter | `client_id`, `action`, `detail` | Scope violation attempts |
 
-The OTel exporter sends metrics to the OpenTelemetry Collector via HTTP at `http://otel-collector.agent-demo.svc:4318`.
+The OTel exporter sends metrics to the OpenTelemetry Collector via HTTP at `http://otel-collector-collector.agent-demo.svc:4318`.
 
 #### Environment Variables
 

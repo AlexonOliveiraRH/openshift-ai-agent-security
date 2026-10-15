@@ -1,0 +1,18 @@
+# Cluster-scoped and shareable: another workload on this cluster may
+# already own this object. The monitoring role applies this file only
+# when the object is absent, and labels what it creates so cleanup can
+# tell the lab's own resource from someone else's.
+# UIPlugin - enables Perses dashboard visualization in the OpenShift console
+# The Monitoring type UIPlugin is GA (api-support: GeneralAvailability)
+# Doc: https://developers.redhat.com/articles/2026/07/07/manage-observability-red-hat-build-perses
+apiVersion: observability.openshift.io/v1alpha1
+kind: UIPlugin
+metadata:
+  labels:
+    app.kubernetes.io/created-by: agent-security-demo
+  name: monitoring
+spec:
+  type: Monitoring
+  monitoring:
+    perses:
+      enabled: true

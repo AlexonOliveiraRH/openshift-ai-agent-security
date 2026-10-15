@@ -26,6 +26,11 @@
         msg: "Cluster domain: {{ cluster_domain }}"
 
   roles:
+    # Runs before anything is written. Refuses to provision if any of the
+    # names the lab uses is already taken by an object it does not own -
+    # which is what makes cleanup's ownership check trustworthy later.
+    - role: preflight
+      tags: [preflight, always]
     - role: namespaces
       tags: [namespaces]
     - role: keycloak
