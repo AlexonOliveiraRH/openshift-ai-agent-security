@@ -1,119 +1,17 @@
 ---
-# A Helm release named mcp-server may already exist here and belong to
-# someone else. Helm tracks which objects a release owns, but not whose
-# release it is - so `helm uninstall mcp-server` at cleanup would happily
-# remove a release this lab never installed. Refuse the collision on the
-# way in, and mark the release secret on the way out so cleanup has
-# something to check.
-# A Helm release named mcp-server may already exist and belong to someone
-# else. Helm tracks which objects a release owns, not whose release it is,
-# so `helm uninstall mcp-server` at cleanup would remove a release this lab
-# never installed. Refuse the collision on the way in, mark our own on the
-# way out.
-#
-# The label test is done by the API server, not by Jinja. A
-# selectattr('app.kubernetes.io/created-by', ...) silently matches nothing:
-# Jinja reads the dots as attribute navigation, so the literal label key is
-# never found and every release looks unlabelled. That mistake made deploy
-# refuse its own release on the second run.
-- name: Look for any mcp-server Helm release
-  kubernetes.core.k8s_info:
-    api_version: v1
-    kind: Secret
-    namespace: "{{ ns_mcp_server }}"
-    label_selectors:
-      - "owner=helm"
-      - "name=mcp-server"
-  register: mcp_release_any
-
-- name: Look for an mcp-server Helm release this lab installed
-  kubernetes.core.k8s_info:
-    api_version: v1
-    kind: Secret
-    namespace: "{{ ns_mcp_server }}"
-    label_selectors:
-      - "owner=helm"
-      - "name=mcp-server"
-      - "app.kubernetes.io/created-by={{ lab_owner_label }}"
-  register: mcp_release_ours
-
-- name: Refuse to deploy over a Helm release the lab does not own
-  ansible.builtin.fail:
-    msg: >-
-      A Helm release named 'mcp-server' already exists in
-      {{ ns_mcp_server }} and was not installed by this lab. Deploying
-      would upgrade it, and cleanup would uninstall it. Remove it
-      yourself, or point the lab at a different namespace.
-  when:
-    - (mcp_release_any.resources | default([]) | length) > 0
-    - (mcp_release_ours.resources | default([]) | length) == 0
-
-- name: Deploy MCP Server via Helm
-  kubernetes.core.helm:
-    name: mcp-server
-    chart_ref: "{{ mcp_server_chart }}"
-    chart_version: "{{ mcp_server_chart_version if mcp_server_chart_version | length > 0 else omit }}"
-    release_namespace: "{{ ns_mcp_server }}"
-    values_files:
-      - "{{ playbook_dir }}/../manifests/05-mcp-server-values.yaml"
-    wait: true
-    wait_timeout: "{{ wait_timeout }}s"
-
-- name: Find the Helm release secret just created
-  kubernetes.core.k8s_info:
-    api_version: v1
-    kind: Secret
-    namespace: "{{ ns_mcp_server }}"
-    label_selectors:
-      - "owner=helm"
-      - "name=mcp-server"
-  register: mcp_release_after
-
-- name: Mark the Helm release as this lab's
-  kubernetes.core.k8s:
-    state: patched
-    api_version: v1
-    kind: Secret
-    namespace: "{{ ns_mcp_server }}"
-    name: "{{ item.metadata.name }}"
-    definition:
-      metadata:
-        labels:
-          app.kubernetes.io/created-by: "{{ lab_owner_label }}"
-  loop: "{{ mcp_release_after.resources | default([]) }}"
-  loop_control:
-    label: "{{ item.metadata.name }}"
-
-- name: Get MCP Server service name
-  kubernetes.core.k8s_info:
-    kind: Service
-    namespace: "{{ ns_mcp_server }}"
-    label_selectors:
-      - "app.kubernetes.io/name=kubernetes-mcp-server"
-  register: mcp_svc_result
-
-- name: Set MCP service name fact
-  ansible.builtin.set_fact:
-    mcp_svc_name: "{{ mcp_svc_result.resources[0].metadata.name }}"
-  when: mcp_svc_result.resources | length > 0
-
-- name: Create MCP Server Route
-  kubernetes.core.k8s:
-    state: present
-    definition:
-      apiVersion: route.openshift.io/v1
-      kind: Route
-      metadata:
-        name: mcp-server
-        labels:
-          app.kubernetes.io/created-by: "{{ lab_owner_label }}"
-        namespace: "{{ ns_mcp_server }}"
-      spec:
-        to:
-          kind: Service
-          name: "{{ mcp_svc_name }}"
-        port:
-          targetPort: 8080
-        tls:
-          termination: edge
-          insecureEdgeTerminationPolicy: Redirect
+- name: Verify the application MCP interface
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ playbook_dir }}/../scripts/verify-mcp.py"
+      - "--target"
+      - "https://target-api-secured-{{ ns_agent_demo }}.{{ cluster_domain }}"
+      - "--keycloak-url"
+      - "https://{{ keycloak_hostname or ('keycloak-keycloak.' + cluster_domain) }}"
+      - "--realm"
+      - "{{ keycloak_realm }}"
+      - "{{ '--verify-tls' if validate_certs else '--no-verify' }}"
+  environment:
+    CLIENT_SECRET: "{{ deployment_agent_secret }}"
+  changed_when: false
+  no_log: true

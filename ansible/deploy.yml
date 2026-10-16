@@ -5,10 +5,12 @@
 
   pre_tasks:
     - name: Verify oc CLI is available
+      tags: [always]
       ansible.builtin.command: oc whoami
       changed_when: false
 
     - name: Auto-detect cluster domain
+      tags: [always]
       kubernetes.core.k8s_info:
         api_version: config.openshift.io/v1
         kind: Ingress
@@ -17,28 +19,34 @@
       when: cluster_domain | length == 0
 
     - name: Set cluster_domain fact
+      tags: [always]
       ansible.builtin.set_fact:
         cluster_domain: "{{ ingress_config.resources[0].spec.domain }}"
       when: cluster_domain | length == 0
 
+    - name: Set Keycloak hostname for every component tag
+      tags: [always]
+      ansible.builtin.set_fact:
+        keycloak_hostname: "keycloak-keycloak.{{ cluster_domain }}"
+      when: keycloak_hostname | length == 0
+
     - name: Display cluster domain
+      tags: [always]
       ansible.builtin.debug:
         msg: "Cluster domain: {{ cluster_domain }}"
 
   roles:
-    # Runs before anything is written. Refuses to provision if any of the
-    # names the lab uses is already taken by an object it does not own -
-    # which is what makes cleanup's ownership check trustworthy later.
+    # Refuse foreign named-resource collisions before provisioning.
     - role: preflight
       tags: [preflight, always]
     - role: namespaces
-      tags: [namespaces]
+      tags: [namespaces, mcp_server]
     - role: keycloak
-      tags: [keycloak]
+      tags: [keycloak, keycloak_realm, mcp_server]
     - role: keycloak_realm
-      tags: [keycloak, keycloak_realm]
+      tags: [keycloak, keycloak_realm, mcp_server]
     - role: target_api
-      tags: [target_api]
+      tags: [target_api, mcp_server]
     - role: llm_server
       tags: [llm_server]
     - role: mcp_server
@@ -65,5 +73,7 @@
             Observe > Alerting:           PrometheusRule alerts
             Observe > Dashboards (Perses): AI Agent Security Monitor
 
-          Verify: ansible-playbook verify.yml
-          Demo:   bash ../scripts/demo.sh
+          From the repository root:
+            Verify: ansible-playbook ansible/verify.yml -i ansible/inventory/hosts.yml
+            Test:   bash scripts/test-e2e.sh
+            Demo:   bash scripts/demo.sh --mcp all

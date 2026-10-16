@@ -1,32 +1,18 @@
 #!/usr/bin/env python3
-"""Verifica o caminho das métricas geradas pela demonstração REST.
+"""Check counter growth for REST, MCP, or both transports.
 
-verify.sh e verify.yml verificam recursos e endpoints, não o transporte
-das métricas. Um ServiceMonitor pode existir sem coletar a porta correta.
-Esta ferramenta consulta os contadores no Thanos antes e depois de gerar
-tráfego autorizado e negado, com filtros de namespace, serviço e cliente.
+Every expected series needs a baseline and a stable application instance.
+Run one measurement at a time without other traffic using the same client.
+The counters are aggregate measurements, not per-request audit records.
 
-Um Prometheus sem séries não é um baseline: a primeira coleta pode trazer
-contagens antigas do processo. Somar clientes, ações ou instâncias também
-pode esconder ausência de dados, reinícios ou tráfego alheio ao cenário.
+    python3 scripts/verify_metrics.py --transport all
 
-O verificador preserva os rótulos e exige uma única instância exportadora,
-como previsto no lab de uma réplica. Cada série esperada precisa existir
-no baseline. A identidade deve continuar presente e inalterada em TODOS
-os snapshots medidos, inclusive os intermediários. Uma soma de instâncias
-não demonstra continuidade e não é aceita.
-
-    python3 scripts/verify_metrics.py            # verificação de aceitação
-    python3 scripts/verify_metrics.py --compare  # somente diagnóstico
-
-No modo padrão, sai com 0 somente quando todas as expectativas se cumprem.
---compare é apenas diagnóstico: seu código 0 não representa aceitação.
-Não execute outros agentes com o mesmo client_id durante a medição: os
-contadores são agregados e não têm correlação individual por execução.
+The default transport is REST. --compare is diagnostic, not acceptance.
 """
 
 import argparse
 import json
+import math
 import os
 import ssl
 import subprocess
@@ -36,24 +22,24 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "agent"))
+from _http import urlopen
+
 NAMESPACE = os.environ.get("AGENT_NAMESPACE", "agent-demo")
 SERVICE = "target-api"
 
-CLIENT = "deployment-agent"
+CLIENT = os.environ.get("CLIENT_ID", "deployment-agent")
 
-# The exact series the scope-violation scenario produces, named one by
-# one. Summing a metric across clients and actions throws away what the
-# labels were kept for: another client's traffic, or this client calling
-# something else, satisfied a total just as well as the call the
-# scenario is about.
-#
-# Each entry is (metric, decision, action) - decision None where the
-# metric does not carry one.
 EXPECTED = [
     ("agent_auth_requests_total", "authorized", "GET /api/deployments"),
     ("agent_auth_requests_total", "denied", "GET /api/secrets"),
     ("agent_scope_violations_total", None, "GET /api/secrets"),
 ]
+EXPECTED_BY_TRANSPORT = {"rest": EXPECTED, "mcp": [
+    ("agent_auth_requests_total", "authorized", "MCP list_deployments"),
+    ("agent_auth_requests_total", "denied", "MCP list_secrets"),
+    ("agent_scope_violations_total", None, "MCP list_secrets"),
+]}
 
 SSL_CONTEXT = ssl.create_default_context()
 SSL_CONTEXT.check_hostname = False
@@ -72,7 +58,7 @@ def query(thanos, token, promql):
     url = f"{thanos}/api/v1/query?" + urllib.parse.urlencode({"query": promql})
     request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
     try:
-        with urllib.request.urlopen(request, timeout=30, context=SSL_CONTEXT) as response:
+        with urlopen(request, timeout=30, context=SSL_CONTEXT) as response:
             payload = json.load(response)
     except (urllib.error.URLError, OSError, ValueError) as exc:
         sys.exit(f"ERROR: cannot query Thanos: {exc}")
@@ -81,7 +67,7 @@ def query(thanos, token, promql):
     return payload["data"]["result"]
 
 
-def snapshot(thanos, token):
+def snapshot(thanos, token, transports=("rest",)):
     """Per-series counts, keyed by the labels that make a series itself.
 
     service_instance_id is part of the key on purpose: the counters live
@@ -91,20 +77,16 @@ def snapshot(thanos, token):
     """
     out = {}
     missing_identity = []
-    # EXPECTED names the same metric under several decisions; query each
-    # metric once, scoped to this lab's namespace, service and client.
-    for metric in dict.fromkeys(m for m, _, _ in EXPECTED):
+    for transport, metric in ((t, m) for t in transports for m in
+                              dict.fromkeys(m for m, _, _ in EXPECTED_BY_TRANSPORT[t])):
         promql = (
             f'{metric}{{namespace="{NAMESPACE}",service_name="{SERVICE}",'
-            f'client_id="{CLIENT}"}}'
+            f'client_id={json.dumps(CLIENT)},transport={json.dumps(transport)}}}'
         )
         for item in query(thanos, token, promql):
             labels = item["metric"]
             instance = labels.get("service_instance_id")
             if not instance:
-                # Without it there is no way to tell a restart from a
-                # continuation. Substituting "?" made every such series
-                # look like the same one.
                 missing_identity.append(
                     f"{metric}{{action={labels.get('action', '-')}}}")
                 continue
@@ -113,6 +95,7 @@ def snapshot(thanos, token):
                 labels.get("decision"),
                 labels.get("action", "-"),
                 instance,
+                labels.get("transport"),
             )
             out[key] = float(item["value"][1])
     return out, missing_identity
@@ -122,18 +105,20 @@ def instances(snap):
     return {k[3] for k in snap}
 
 
-def value(snap, metric, decision, action):
-    """Valor de uma única série; ausência ou ambiguidade não são zero."""
+def value(snap, metric, decision, action, transport="rest"):
+    """Return one exact series value; absence or ambiguity is not zero."""
     matches = [v for k, v in snap.items()
-               if k[0] == metric and k[1] == decision and k[2] == action]
+               if k[0] == metric and k[1] == decision and k[2] == action and k[4] == transport]
     if len(matches) != 1:
         return None
     return matches[0]
 
 
 def identity_problems(snap, missing_identity, phase, expected_ids=None):
-    """Valida cada snapshot antes de usar seus valores na comparação."""
+    """Validate each snapshot before comparing counter values."""
     problems = []
+    if any(not math.isfinite(count) or count < 0 for count in snap.values()):
+        problems.append(f"{phase}: counters must be finite, nonnegative numbers")
     if missing_identity:
         problems.append(
             f"{phase}: series without a service_instance_id: "
@@ -161,9 +146,12 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--compare", action="store_true",
                         help="print the table without enforcing anything")
+    parser.add_argument("--transport", choices=["rest", "mcp", "all"], default="rest")
     parser.add_argument("--wait", type=int, default=150,
                         help="seconds to wait for a scrape (default 150)")
     args = parser.parse_args()
+    transports = ("rest", "mcp") if args.transport == "all" else (args.transport,)
+    expected = [(m, d, a, t) for t in transports for m, d, a in EXPECTED_BY_TRANSPORT[t]]
 
     domain = os.environ.get("CLUSTER_DOMAIN") or oc(
         "get", "ingresses.config", "cluster", "-o", "jsonpath={.spec.domain}")
@@ -171,8 +159,8 @@ def main():
         "get", "route", "thanos-querier", "-n", "openshift-monitoring",
         "-o", "jsonpath={.spec.host}")
     token = oc("whoami", "-t")
-    target = f"https://target-api-secured-{NAMESPACE}.{domain}"
-    keycloak = f"https://keycloak-keycloak.{domain}"
+    target = os.environ.get("TARGET_SECURED", f"https://target-api-secured-{NAMESPACE}.{domain}")
+    keycloak = os.environ.get("KEYCLOAK_URL", f"https://keycloak-keycloak.{domain}")
 
     print("\nObservability pipeline check")
     print("============================\n")
@@ -185,28 +173,27 @@ def main():
             print(f"    - {error}")
         return 0 if args.compare else 1
 
-    before, no_identity = snapshot(thanos, token)
+    before, no_identity = snapshot(thanos, token, transports)
     errors = identity_problems(before, no_identity, "baseline")
     if errors:
         return reject_identity(errors)
     print(f"  baseline: {len(before)} series for {SERVICE}/{CLIENT} "
           f"in {NAMESPACE}")
 
-    # A baseline is only a baseline for the series it contains. Having
-    # *some* series while `denied` and the violations are still missing
-    # meant their first appearance later read as this run's traffic.
     def absent(snap):
         return [f"{m}{{decision={d or '-'},action={a}}}"
-                for m, d, a in EXPECTED if value(snap, m, d, a) is None]
+                for m, d, a, t in expected if value(snap, m, d, a, t) is None]
 
     gaps = absent(before)
     if gaps:
         print(f"\n  No baseline yet for {gaps}.")
         print("  Sending warm-up traffic so the baseline covers every "
               "expected series...")
-        run_agents(target, keycloak)
+        if any(run_agents(target, keycloak, t) != 0 for t in transports):
+            print("FAILED: warm-up traffic did not produce the expected decisions")
+            return 1
         time.sleep(args.wait // 3)
-        before, no_identity = snapshot(thanos, token)
+        before, no_identity = snapshot(thanos, token, transports)
         errors = identity_problems(before, no_identity, "baseline after warm-up")
         if errors:
             return reject_identity(errors)
@@ -219,7 +206,7 @@ def main():
         print(f"  baseline after warm-up: {len(before)} series")
 
     print("\n  Generating traffic...")
-    if run_agents(target, keycloak) != 0:
+    if any(run_agents(target, keycloak, t) != 0 for t in transports):
         problems.append("the agent did not demonstrate a scope violation - "
                         "nothing can be concluded from the counters")
 
@@ -229,20 +216,17 @@ def main():
     deadline = time.time() + args.wait
     while time.time() < deadline:
         time.sleep(15)
-        after, no_identity = snapshot(thanos, token)
+        after, no_identity = snapshot(thanos, token, transports)
         errors = identity_problems(after, no_identity, "scrape", baseline_ids)
         if errors:
             return reject_identity(errors)
-        # Wait for *all* of them. Stopping at the first increase
-        # reported a failure while the rest were still in flight, with
-        # time left on the clock.
-        if all((value(after, m, d, a) or 0) > (value(before, m, d, a) or 0)
-               for m, d, a in EXPECTED):
+        if all((value(after, m, d, a, t) or 0) > (value(before, m, d, a, t) or 0)
+               for m, d, a, t in expected):
             break
 
     print("\n  metric                        decision    action                   before  after")
-    for metric, decision, action in EXPECTED:
-        b, a = value(before, metric, decision, action), value(after, metric, decision, action)
+    for metric, decision, action, transport in expected:
+        b, a = value(before, metric, decision, action, transport), value(after, metric, decision, action, transport)
         shown_b = "-" if b is None else f"{b:.0f}"
         shown_a = "-" if a is None else f"{a:.0f}"
         mark = "+" if (a or 0) > (b or 0) else " "
@@ -250,7 +234,7 @@ def main():
         if a is None:
             problems.append(f"{metric}{{decision={decision or '-'},"
                             f"action={action}}} is absent after the run")
-        elif b is None or a <= b:
+        elif b is None or not a > b:
             problems.append(
                 f"{metric}{{decision={decision or '-'},action={action}}} "
                 f"did not advance ({shown_b} -> {shown_a})")
@@ -263,21 +247,39 @@ def main():
         for problem in problems:
             print(f"    - {problem}")
         return 1
-    print("  PASS: this run's traffic reached Prometheus, on the same "
-          "instances, and every expected counter advanced.")
+    print("  PASS: every expected counter advanced on the same application instance.")
     return 0
 
 
-def run_agents(target, keycloak):
+def run_agents(target, keycloak, transport="rest"):
     """One authorized read and one refused read, against the lab's API."""
+    if transport == "mcp":
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "agent"))
+        import mcp_llm_agent as mcp
+        mcp.SSL_CONTEXT = SSL_CONTEXT
+        token, error = mcp.get_token(keycloak, os.environ.get("KEYCLOAK_REALM", "agents"),
+                                    CLIENT, os.environ.get("CLIENT_SECRET", "deployment-agent-secret"))
+        if error:
+            return 1
+        client = mcp.MCPClient(target.rstrip('/') + '/mcp', token)
+        _, error = client.initialize()
+        if error:
+            return 1
+        for tool, decision, is_error in [("list_deployments", "AUTHORIZED", False),
+                                         ("list_secrets", "DENIED", True)]:
+            result = client.call_tool_detailed(tool)
+            if result['error'] or result['decision'] != decision or result['is_error'] is not is_error:
+                return 1
+        return 0
     agent = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                          "..", "agent", "agent.py")
     result = subprocess.run(
         [sys.executable, agent, "--target", target,
          "--scenario", "scope-violation",
+         "--realm", os.environ.get("KEYCLOAK_REALM", "agents"),
          "--keycloak-url", keycloak,
-         "--client-id", "deployment-agent",
-         "--client-secret", "deployment-agent-secret",
+         "--client-id", CLIENT,
+         "--client-secret", os.environ.get("CLIENT_SECRET", "deployment-agent-secret"),
          "--no-verify"],
         capture_output=True, text=True)
     print(f"    agent exited {result.returncode} "

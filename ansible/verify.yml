@@ -1,4 +1,5 @@
 ---
+# Verify resource readiness and reachable endpoints; test-e2e.sh validates behavior.
 - name: Verify Agent Security Demo Environment
   hosts: localhost
   gather_facts: false
@@ -27,7 +28,6 @@
         - "{{ ns_keycloak }}"
         - "{{ ns_agent_demo }}"
         - "{{ ns_llm_serving }}"
-        - "{{ ns_mcp_server }}"
       failed_when: ns_check.resources | length == 0
 
     - name: Check Keycloak pod is running
@@ -39,10 +39,6 @@
         field_selectors:
           - "status.phase=Running"
       register: kc_pod
-      # Running is not serving: a pod whose readiness probe is failing
-      # stays Running while the Service drops it from its endpoints. MCP
-      # and OTel were weaker still - they asserted only that a pod object
-      # existed, so Pending and CrashLoopBackOff passed.
       failed_when: >-
         (kc_pod.resources | default([])
          | selectattr('status.conditions', 'defined')
@@ -63,10 +59,6 @@
       loop:
         - target-api-unsecured
         - target-api-secured
-      # Running is not serving: a pod whose readiness probe is failing
-      # stays Running while the Service drops it from its endpoints. MCP
-      # and OTel were weaker still - they asserted only that a pod object
-      # existed, so Pending and CrashLoopBackOff passed.
       failed_when: >-
         (api_pods.resources | default([])
          | selectattr('status.conditions', 'defined')
@@ -84,10 +76,6 @@
         field_selectors:
           - "status.phase=Running"
       register: llm_pod
-      # Running is not serving: a pod whose readiness probe is failing
-      # stays Running while the Service drops it from its endpoints. MCP
-      # and OTel were weaker still - they asserted only that a pod object
-      # existed, so Pending and CrashLoopBackOff passed.
       failed_when: >-
         (llm_pod.resources | default([])
          | selectattr('status.conditions', 'defined')
@@ -96,24 +84,9 @@
          | selectattr('status', 'equalto', 'True')
          | list | length) == 0
 
-    - name: Check MCP server pod is ready
-      kubernetes.core.k8s_info:
-        kind: Pod
-        namespace: "{{ ns_mcp_server }}"
-        field_selectors:
-          - "status.phase=Running"
-      register: mcp_pod
-      # Running is not serving: a pod whose readiness probe is failing
-      # stays Running while the Service drops it from its endpoints. MCP
-      # and OTel were weaker still - they asserted only that a pod object
-      # existed, so Pending and CrashLoopBackOff passed.
-      failed_when: >-
-        (mcp_pod.resources | default([])
-         | selectattr('status.conditions', 'defined')
-         | map(attribute='status.conditions') | flatten
-         | selectattr('type', 'equalto', 'Ready')
-         | selectattr('status', 'equalto', 'True')
-         | list | length) == 0
+    - name: Verify the MCP application protocol and tool catalog
+      ansible.builtin.include_role:
+        name: mcp_server
 
     - name: Check OTel Collector pod is ready
       kubernetes.core.k8s_info:
@@ -124,10 +97,6 @@
         field_selectors:
           - "status.phase=Running"
       register: otel_pod
-      # Running is not serving: a pod whose readiness probe is failing
-      # stays Running while the Service drops it from its endpoints. MCP
-      # and OTel were weaker still - they asserted only that a pod object
-      # existed, so Pending and CrashLoopBackOff passed.
       failed_when: >-
         (otel_pod.resources | default([])
          | selectattr('status.conditions', 'defined')
@@ -144,15 +113,9 @@
         namespace: "{{ item.namespace }}"
       register: route_check
       loop:
-        # The RHBK operator names the Keycloak Route itself
-        # (keycloak-ingress-246k9 on this cluster), so it is found by
-        # its host rather than by a name the lab does not choose. The
-        # check looked for a Route called "keycloak", failed, and was
-        # waved through by ignore_errors.
         - { name: target-api-unsecured, namespace: "{{ ns_agent_demo }}" }
         - { name: target-api-secured, namespace: "{{ ns_agent_demo }}" }
         - { name: llm-server, namespace: "{{ ns_llm_serving }}" }
-        - { name: mcp-server, namespace: "{{ ns_mcp_server }}" }
       failed_when: route_check.resources | length == 0
 
     - name: Check the Keycloak Route the operator created
@@ -230,10 +193,6 @@
         field_selectors:
           - "status.phase=Running"
       register: perses_pod
-      # Running is not serving: a pod whose readiness probe is failing
-      # stays Running while the Service drops it from its endpoints. MCP
-      # and OTel were weaker still - they asserted only that a pod object
-      # existed, so Pending and CrashLoopBackOff passed.
       failed_when: >-
         (perses_pod.resources | default([])
          | selectattr('status.conditions', 'defined')
@@ -255,25 +214,12 @@
           selectattr('type', 'equalto', 'Available') |
           selectattr('status', 'equalto', 'True') | list | length == 0
 
-    # Everything above fails the play when it fails, so reaching this
-    # task does mean the resources are in place. What it does not mean
-    # is that the demo works: these checks look at objects, not at
-    # traffic. "Demo environment is ready" overstated that - and with
-    # ignore_errors on the Route check it was printed over a real
-    # failure.
     - name: Verification summary
       ansible.builtin.debug:
         msg: |
           All resource checks passed: the components are deployed and
           their endpoints answer.
 
-          This does not show that the demo works - these checks look
-          at objects, not at traffic. For that, from the repository
-          root (not from ansible/, where this playbook leaves you):
+          Run all scenarios and metric acceptance from the repository root:
 
-            cd ..
-            python3 scripts/verify_metrics.py
-            bash scripts/demo.sh --simple all
-
-          The first confirms this run's counters reached Prometheus;
-          the second runs the agents and prints their verdicts.
+            bash scripts/test-e2e.sh

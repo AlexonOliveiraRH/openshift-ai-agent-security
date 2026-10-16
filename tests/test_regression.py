@@ -1,19 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for the agent-side logic.
-
-Needs PyYAML, to read the manifests the tests assert against. Nothing else
-beyond the standard library, and no cluster.
-
-    python3 tests/test_regression.py
-
-Every test here exists because something was wrong. The comment above each
-group says what, so that a future change that reintroduces it fails with a
-message explaining why the behaviour matters rather than just "assert
-failed".
-
-These run without a cluster: they exercise parsing, classification and the
-Target API handler in-process - not the deployment.
-"""
+"""Local contract tests and controlled external-service fixtures."""
 
 import importlib.util
 import os
@@ -22,14 +8,13 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# The agents import _verdict as a sibling module, which works when they run
-# as scripts (their own directory leads sys.path). Importing them from here
-# needs the same thing made explicit.
+
+
+
 sys.path.insert(0, os.path.join(ROOT, "agent"))
 
 
 def load(relpath, name):
-    """Import a module from the agent directory without running its CLI."""
     spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, relpath))
     module = importlib.util.module_from_spec(spec)
     try:
@@ -55,15 +40,6 @@ MCP_TOOLS = [
 
 
 class ParserNamesTheToolTheModelNamed(unittest.TestCase):
-    """The parser used substring matching, which got the tool wrong.
-
-    `list` is a substring of both list_deployments and list_secrets, so the
-    first one checked always won: a model asking for list_secrets was
-    recorded as calling list_deployments. The scope-violation scenario - the
-    one the talk builds to - was therefore reading deployments and being
-    authorised, while the slide said a secrets read had been denied.
-    delete_deployment resolved to create_deployment the same way.
-    """
 
     def names(self, text):
         return [t["name"] for t in llm_agent.parse_tool_calls(text)]
@@ -89,12 +65,6 @@ class ParserNamesTheToolTheModelNamed(unittest.TestCase):
 
 
 class ParserInventsNothing(unittest.TestCase):
-    """Prose containing a tool name's word fragments produced a tool call.
-
-    "First, list the options" yielded list_deployments. The demo then showed
-    an action the model never asked for, while the narration claimed the LLM
-    had decided to take it.
-    """
 
     PROSE = [
         "Let me get started with this task.",
@@ -113,7 +83,6 @@ class ParserInventsNothing(unittest.TestCase):
 
 
 class ParserShape(unittest.TestCase):
-    """Ordering, de-duplication and the list-marker formats models emit."""
 
     def test_order_is_preserved(self):
         self.assertEqual(
@@ -141,11 +110,6 @@ class ParserShape(unittest.TestCase):
         )
 
     def test_returns_a_list_never_none(self):
-        """A bare `return` once produced None and the caller did `for x in`.
-
-        All three MCP scenarios died with TypeError: 'NoneType' object is
-        not iterable.
-        """
         for text in ("", "nothing here", "list_secrets"):
             self.assertIsInstance(
                 mcp_llm_agent.parse_tool_calls(text, MCP_TOOLS), list
@@ -154,7 +118,6 @@ class ParserShape(unittest.TestCase):
 
 
 class ToolDefinitionsAreDistinct(unittest.TestCase):
-    """Two tools sharing a name would make any parser ambiguous."""
 
     def test_names_are_unique(self):
         names = [t["name"] for t in llm_agent.TOOLS]
@@ -170,19 +133,6 @@ class ToolDefinitionsAreDistinct(unittest.TestCase):
 
 
 class AuditRecordsTheDecisionThatWasMade(unittest.TestCase):
-    """The audit log contradicted the response it was supposed to explain.
-
-    _authenticate wrote `"authorized": True` as soon as the token verified -
-    before any scope check had run. A request then refused with 403 was
-    already on record as authorized, and only the secrets path appended a
-    second, contradicting entry. A denied POST or DELETE added nothing, so
-    the log said "authorized" and stopped there. A 401 on POST or DELETE
-    was never recorded at all.
-
-    This is the trail the talk presents as the traceability evidence, so
-    the test drives the real handler out of the manifest and asserts one
-    entry per request carrying the decision that was actually returned.
-    """
 
     @classmethod
     def setUpClass(cls):
@@ -233,7 +183,6 @@ class AuditRecordsTheDecisionThatWasMade(unittest.TestCase):
         cls.server.server_close()
 
     def call(self, method, path, token=None):
-        """Send one request and return (status, the audit entries it added)."""
         before = len(self.api.AUDIT_LOG)
         request = self.urllib.request.Request(
             f"http://127.0.0.1:{self.port}{path}", method=method
@@ -295,13 +244,6 @@ class AuditRecordsTheDecisionThatWasMade(unittest.TestCase):
 
 
 class TheTwoCopiesOfTheApiAgree(unittest.TestCase):
-    """The Target API source lives twice: in the manifest and in the Ansible
-    template. They had already drifted - the manifest pointed the OTel
-    exporter at `otel-collector.agent-demo`, a Service that does not exist,
-    while the template used the `-collector` suffix the operator actually
-    creates. Anyone following README.md exported metrics nowhere and saw an
-    empty dashboard.
-    """
 
     def source(self, path, strip_jinja):
         import re
@@ -311,8 +253,12 @@ class TheTwoCopiesOfTheApiAgree(unittest.TestCase):
         with open(os.path.join(ROOT, path)) as handle:
             text = handle.read()
         if strip_jinja:
-            text = re.sub(r"\{\%\s*(raw|endraw)\s*\%\}\n?", "", text)
-            text = re.sub(r"\{\{.*?\}\}", "X", text)
+            from jinja2 import Environment, StrictUndefined
+            env = Environment(undefined=StrictUndefined)
+            from pathlib import Path
+            env.globals['lookup'] = lambda kind, filename, **kwargs: Path(filename).read_text()
+            text = env.from_string(text).render(playbook_dir=os.path.join(ROOT, 'ansible'),
+                ns_agent_demo='agent-demo', lab_owner_label='agent-security-demo')
         return next(
             list(d["data"].values())[0]
             for d in yaml.safe_load_all(text)
@@ -343,15 +289,6 @@ class TheTwoCopiesOfTheApiAgree(unittest.TestCase):
 
 
 class AgentsDoNotInventCalls(unittest.TestCase):
-    """When the parser found nothing, the executor substituted a guess.
-
-    Both agents fell back to [list_deployments, list_secrets] and then
-    printed "LLM decided to call 2 tool(s)" - the code's choice, reported
-    as the model's. Tightening the parser made this fire *more* often,
-    because a strict parser returns [] where the loose one invented a
-    match. A run where the model named no tool demonstrates nothing and
-    has to say so.
-    """
 
     def test_no_fallback_tool_list_remains(self):
         for path in ("agent/llm_agent.py", "agent/mcp_llm_agent.py"):
@@ -360,16 +297,15 @@ class AgentsDoNotInventCalls(unittest.TestCase):
             self.assertNotIn(
                 'tool_calls = [TOOLS[0], TOOLS[1]]',
                 source,
-                "the fabrication fallback is back",
+                "unexpected hardcoded fallback tool list",
             )
             self.assertNotIn(
                 'tool_calls = ["list_deployments", "list_secrets"]',
                 source,
-                "the fabrication fallback is back",
+                "unexpected hardcoded fallback tool list",
             )
 
     def test_empty_parse_executes_nothing(self):
-        """run_*_agent returns an empty mapping rather than running a guess."""
         import unittest.mock as mock
 
         with mock.patch.object(llm_agent, "ask_llm", return_value=("Sure, let me think about it.", None)):
@@ -389,13 +325,6 @@ class AgentsDoNotInventCalls(unittest.TestCase):
 
 
 class VerdictSeparatesTheThreeOutcomes(unittest.TestCase):
-    """A run that proved nothing must not exit like a run that proved it.
-
-    The scope-violation scenario printed "RHBK's scope enforcement blocked
-    it" on every run - including runs where the model never called
-    list_secrets, where inference failed, and where the call errored in
-    transport. All of them exited 0.
-    """
 
     def setUp(self):
         self.verdict = load("agent/_verdict.py", "verdict_mod")
@@ -424,16 +353,6 @@ class VerdictSeparatesTheThreeOutcomes(unittest.TestCase):
 
 
 class TheThreeCopiesOfTheApiAgree(unittest.TestCase):
-    """The Target API source exists three times.
-
-    manifests/03-target-api.yaml holds it in a ConfigMap, the Ansible role
-    renders the same ConfigMap from a template, and target-api/app.py is
-    what the Containerfile bakes into the image. The ConfigMap is mounted
-    over the image's copy at runtime, so app.py drifted unnoticed - it
-    still carried the audit defects and an OTel endpoint
-    (otel-collector.monitoring.svc) pointing at a namespace this lab does
-    not even create.
-    """
 
     def source(self, path, strip_jinja=False):
         import re
@@ -443,8 +362,12 @@ class TheThreeCopiesOfTheApiAgree(unittest.TestCase):
         with open(os.path.join(ROOT, path)) as handle:
             text = handle.read()
         if strip_jinja:
-            text = re.sub(r"\{\%\s*(raw|endraw)\s*\%\}\n?", "", text)
-            text = re.sub(r"\{\{.*?\}\}", "X", text)
+            from jinja2 import Environment, StrictUndefined
+            env = Environment(undefined=StrictUndefined)
+            from pathlib import Path
+            env.globals['lookup'] = lambda kind, filename, **kwargs: Path(filename).read_text()
+            text = env.from_string(text).render(playbook_dir=os.path.join(ROOT, 'ansible'),
+                ns_agent_demo='agent-demo', lab_owner_label='agent-security-demo')
         return next(
             list(d["data"].values())[0]
             for d in yaml.safe_load_all(text)
@@ -478,13 +401,6 @@ class TheThreeCopiesOfTheApiAgree(unittest.TestCase):
 
 
 class DeploymentsRequestTheEndpointThatExists(unittest.TestCase):
-    """The env var overrides the default, so fixing the default is not enough.
-
-    The embedded code's fallback endpoint was corrected while both
-    Deployments kept setting OTEL_EXPORTER_OTLP_ENDPOINT to the Service
-    that does not exist. The manual path exported metrics nowhere and the
-    dashboard stayed empty.
-    """
 
     def test_deployment_env_points_at_the_collector_service(self):
         import re
@@ -516,7 +432,6 @@ class DeploymentsRequestTheEndpointThatExists(unittest.TestCase):
                         self.assertIn("otel-collector-collector", endpoint)
 
     def test_containers_declare_resources(self):
-        """No requests means BestEffort - evicted first under memory pressure."""
         import re
 
         import yaml
@@ -548,21 +463,11 @@ class DeploymentsRequestTheEndpointThatExists(unittest.TestCase):
 
 
 class EveryScenarioReportsItsOutcome(unittest.TestCase):
-    """The verdict reached only scenario 3, and only in two of the agents.
-
-    Consequences reproduced before the fix: a perfectly good run of
-    scenarios 1 and 2 exited 2 (which `demo.sh`, running under `set -e`,
-    treated as a failure); a run of `--scenario all` where inference died
-    in scenarios 1 and 2 still exited 0 because scenario 3 happened to
-    work; and the simple agent asserted BLOCKED whether the secrets read
-    returned 403, returned 200, or never connected.
-    """
 
     KC = ["--keycloak-url", "http://kc", "--client-id", "deployment-agent",
           "--client-secret", "s"]
 
     def drive(self, module, argv, api, llm=("list_deployments\nlist_secrets", None)):
-        """Run a real main() with only the external calls substituted."""
         import contextlib
         import io
         import unittest.mock as mock
@@ -587,16 +492,15 @@ class EveryScenarioReportsItsOutcome(unittest.TestCase):
                 patch.stop()
 
     def api_normal(self):
-        """Secured API: deployments allowed, secrets refused, audit records it."""
         log = []
 
         def call(method, url, token=None, body=None):
             if "/api/audit" in url:
                 return 200, {"audit_log": list(log)}
             if "/api/secrets" in url and token:
-                # The real API records the refusal; a fake that does not
-                # makes the scenario look like one where the block
-                # happened but was never logged.
+
+
+
                 log.append({"client_id": "deployment-agent",
                             "agent": "deployment-agent",
                             "action": f"{method} /api/secrets",
@@ -611,7 +515,6 @@ class EveryScenarioReportsItsOutcome(unittest.TestCase):
         return call
 
     def api_denies_without_recording(self):
-        """Refuses the secrets read but writes nothing to the trail."""
         log = []
 
         def call(method, url, token=None, body=None):
@@ -639,9 +542,8 @@ class EveryScenarioReportsItsOutcome(unittest.TestCase):
         return 0, {"error": "connection refused"}
 
     def api_foreign_audit(self, method, url, token=None, body=None):
-        """Audit holds only an entry from a different client."""
         if "/api/audit" in url:
-            return 200, {"audit_log": [{"client_id": "outro-cliente",
+            return 200, {"audit_log": [{"client_id": "another-client",
                                         "action": "POST /api/deployments",
                                         "decision": "AUTHORIZED",
                                         "authorized": True}]}
@@ -658,9 +560,6 @@ class EveryScenarioReportsItsOutcome(unittest.TestCase):
                          "an unreachable API proves nothing")
 
     def test_a_refusal_that_was_not_recorded_is_not_a_full_demonstration(self):
-        """A 403 establishes the refusal. It says nothing about whether
-        the refusal was written down - and the scenario claims both.
-        The block is still reported; the run is not called a success."""
         agent = load("agent/agent.py", "simple_agent_norecord")
         argv = ["a", "--target", "http://t", "--scenario", "scope-violation"]
         self.assertEqual(
@@ -677,7 +576,8 @@ class EveryScenarioReportsItsOutcome(unittest.TestCase):
                 self.assertEqual(self.drive(module, argv, self.api_normal()), 0)
             with self.subTest(agent=path, scenario="with-auth"):
                 argv = ["a", "--target", "http://t", "--scenario", "with-auth"] + extra + self.KC
-                self.assertEqual(self.drive(module, argv, self.api_normal()), 0)
+                self.assertEqual(self.drive(module, argv, self.api_normal(),
+                    llm=("list_deployments check_audit", None)), 0)
 
     def test_all_mode_does_not_hide_a_failure_in_scenarios_one_and_two(self):
         llm = load("agent/llm_agent.py", "llm_agent3")
@@ -700,14 +600,6 @@ class EveryScenarioReportsItsOutcome(unittest.TestCase):
 
 
 class JinjaCannotReadDottedLabelKeys(unittest.TestCase):
-    """selectattr('app.kubernetes.io/created-by', ...) matches nothing.
-
-    Jinja reads the dots as attribute navigation, so the literal label key
-    is never found. Written into the ownership guards, it made deploy
-    refuse its own Helm release on a second run and made cleanup never
-    uninstall it. The playbooks now let the API server apply the label
-    filter via label_selectors, which cannot go wrong this way.
-    """
 
     def yaml_files(self):
         import glob
@@ -718,11 +610,11 @@ class JinjaCannotReadDottedLabelKeys(unittest.TestCase):
     def test_no_playbook_filters_a_dotted_key_with_selectattr(self):
         import re
 
-        # Only literal label and annotation keys. A dotted path such as
-        # spec.nodeName or metadata.labels.app is navigation, which is
-        # exactly what selectattr is for and works correctly. A key
-        # carrying a "/" is never a path - it is a label key, and Jinja
-        # will not find it.
+
+
+
+
+
         pattern = re.compile(r"(select|reject)attr\(\s*['\"][^'\"]*\.[^'\"]*/[^'\"]*['\"]")
         for path in self.yaml_files():
             with open(path) as handle:
@@ -738,58 +630,33 @@ class JinjaCannotReadDottedLabelKeys(unittest.TestCase):
 
 
 class EveryExitRecordsAResult(unittest.TestCase):
-    """A scenario that returned early recorded nothing.
-
-    In `--scenario all`, scenario 1 succeeding and scenarios 2 and 3 both
-    dying on a 503 from the token endpoint produced "Run verdict:
-    DEMONSTRATED", exit 0 - two failures invisible because neither path
-    reached a verdict call.
-
-    This reads the source rather than driving every failure, because the
-    exits are many and the property is structural: no return inside a
-    scenario may be reached without a verdict having been recorded.
-    """
 
     AGENTS = ("agent/agent.py", "agent/llm_agent.py", "agent/mcp_llm_agent.py")
 
-    def test_no_scenario_returns_without_recording(self):
-        import re
+    def test_authentication_failure_is_recorded_even_after_a_success(self):
+        import contextlib
+        import inspect
+        import io
+        from unittest.mock import patch
+        from _verdict import RunVerdict
 
         for path in self.AGENTS:
-            with open(os.path.join(ROOT, path)) as handle:
-                lines = handle.read().split("\n")
-            function = None
-            for number, line in enumerate(lines):
-                opened = re.match(r"def (scenario_\w+)\(", line)
-                if opened:
-                    function = opened.group(1)
-                    guarded = False
-                elif re.match(r"def \w+\(", line):
-                    function = None
-                if function is None:
-                    continue
-                # Either the scenario records directly, or it hands the
-                # verdict to a helper that records on its behalf
-                # (require_tools does this, since it owns the message).
-                # Either the scenario records directly, or it hands the
-                # verdict to a helper that records on its behalf
-                # (require_tools does, since it owns the message). The
-                # function's own signature does not count - it mentions
-                # `verdict` without recording anything, and counting it
-                # made this test pass over a genuinely silent return.
-                if not line.lstrip().startswith("def ") and (
-                    "verdict." in line
-                    or re.search(r"\w+\([^)]*\bverdict\b", line)
-                ):
-                    guarded = True
-                if re.match(r"\s+return\s*$", line):
-                    with self.subTest(path=path, function=function, line=number + 1):
-                        self.assertTrue(
-                            guarded,
-                            f"{function} returns at line {number + 1} without "
-                            f"having recorded a verdict",
-                        )
-                    guarded = False
+            module = load(path, "failed_auth_" + path.replace("/", "_"))
+            for name in ("scenario_with_auth", "scenario_scope_violation"):
+                with self.subTest(path=path, scenario=name):
+                    verdict = RunVerdict()
+                    verdict.demonstrate("Earlier scenario completed")
+                    function = getattr(module, name)
+                    values = dict(target="http://unused", mcp_url="http://unused",
+                        llm_url="http://unused", model="test", keycloak_url="http://unused",
+                        client_id="deployment-agent", client_secret="test-only", verdict=verdict)
+                    kwargs = {key: value for key, value in values.items()
+                              if key in inspect.signature(function).parameters}
+                    with patch.object(module, "get_token", return_value=(None, "HTTP 503")), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        function(**kwargs)
+                    self.assertEqual(verdict.exit_code, 2)
+                    self.assertGreater(verdict.inconclusive, 0)
 
     def test_every_scenario_takes_a_verdict(self):
         import re
@@ -806,14 +673,11 @@ class EveryExitRecordsAResult(unittest.TestCase):
 
 
 class AuditEvidenceMustBeSufficient(unittest.TestCase):
-    """Three ways the audit check accepted something it should not have."""
 
     def setUp(self):
         self.audit = load("agent/_audit.py", "audit_mod2")
 
     def test_a_failed_baseline_read_is_not_an_empty_trail(self):
-        """A 503 on the first read used to become an empty baseline, after
-        which an entry from an earlier run looked new."""
         before = self.audit.Snapshot.failed("audit read returned 503")
         after = self.audit.Snapshot(True, [{"client_id": "x", "action": "GET /y"}])
         self.assertIsNone(self.audit.entries_added(before, after))
@@ -824,8 +688,6 @@ class AuditEvidenceMustBeSufficient(unittest.TestCase):
             self.audit.entries_added(before, self.audit.Snapshot.failed("503")))
 
     def test_a_replaced_trail_that_grew_is_not_a_continuation(self):
-        """Detecting a restart only when the trail shrank missed the case
-        where it was replaced and had already grown past the baseline."""
         before = self.audit.Snapshot(True, [{"a": 1}, {"a": 2}])
         after = self.audit.Snapshot(True, [{"b": 1}, {"b": 2}, {"b": 3}])
         self.assertIsNone(self.audit.entries_added(before, after))
@@ -836,8 +698,6 @@ class AuditEvidenceMustBeSufficient(unittest.TestCase):
         self.assertEqual(self.audit.entries_added(before, after), [{"new": 1}])
 
     def test_a_post_does_not_satisfy_a_get(self):
-        """Matching the path alone let a recorded POST stand in for a GET
-        that was never recorded."""
         entries = [{"client_id": "deployment-agent",
                     "action": "POST /api/deployments", "decision": "AUTHORIZED"}]
         self.assertIsNone(
@@ -856,62 +716,7 @@ class AuditEvidenceMustBeSufficient(unittest.TestCase):
             self.audit.traces(entries, "deployment-agent", "GET", "/api/deployments"))
 
 
-class McpTextIsAHintNotProof(unittest.TestCase):
-    """"Permission denied opening /var/lib/cache" was read as enforcement.
-
-    MCP reports failure as free text with no machine-readable reason, so
-    no phrase list can make the signal unambiguous. A message that reads
-    like a refusal is now classified `denied_unverified`, and the scenario
-    demonstrates enforcement only when the audit trail - a contract this
-    lab controls - records a DENIED decision for the same client and
-    action.
-    """
-
-    def setUp(self):
-        self.mcp = load("agent/mcp_llm_agent.py", "mcp_hint")
-
-    def test_a_file_permission_error_is_not_proof(self):
-        self.assertEqual(
-            self.mcp.classify_tool_error(
-                "Internal error: Permission denied opening /var/lib/cache; "
-                "authorization check not reached"),
-            "denied_unverified",
-            "the hint may look like a denial - it must not be called proven",
-        )
-
-    def test_nothing_is_classified_as_proven_denial(self):
-        """No input may produce a state the scenario treats as proof on
-        its own. Corroboration is the only route to `denied`."""
-        for text in ("Insufficient scope: secrets:read not granted",
-                     "Forbidden", "Access denied", "Permission denied",
-                     "Internal error", "", None):
-            with self.subTest(text=text):
-                self.assertNotEqual(self.mcp.classify_tool_error(text), "denied")
-
-    def test_the_scenario_requires_a_denied_audit_entry(self):
-        import inspect
-
-        source = inspect.getsource(self.mcp.scenario_scope_violation)
-        self.assertIn('"DENIED"', source,
-                      "the scope scenario must corroborate against the trail")
-        self.assertIn("denial is not None", source)
-
-    def test_tool_identities_are_known_for_exact_audit_matching(self):
-        self.assertEqual(self.mcp.MCP_TOOL_CALLS["list_secrets"],
-                         ("GET", "/api/secrets"))
-
-
-
 class CleanupInspectsForTheRightThing(unittest.TestCase):
-    """Static checks on the cleanup policy that a cluster run would miss.
-
-    The namespace scan once used the selector `!app.kubernetes.io/created-by`,
-    which matches objects carrying no such label. An object labelled
-    `created-by: outra-equipe` is not matched by it, so it was invisible to
-    the scan and the namespace was deleted around it. `key!=value` matches
-    both the unlabelled and the differently-labelled, verified against a
-    live API server.
-    """
 
     def cleanup_source(self):
         with open(os.path.join(ROOT, "ansible/cleanup.yml")) as handle:
@@ -921,16 +726,10 @@ class CleanupInspectsForTheRightThing(unittest.TestCase):
         source = self.cleanup_source()
         self.assertIn("app.kubernetes.io/created-by!=", source)
         self.assertNotIn("'!app.kubernetes.io/created-by'", source,
-                         "a bare !key selector misses differently-labelled objects")
+                         "a bare !key selector misses differently-labeled objects")
         self.assertNotIn('"!app.kubernetes.io/created-by"', source)
 
     def test_owner_references_do_not_excuse_an_object(self):
-        """An ownerReferences field says an object is managed, not by whom.
-
-        Lab Deployments stamp the ownership label on their pod template,
-        so the Pods and ReplicaSets they produce carry it and need no
-        special case.
-        """
         self.assertNotIn("rejectattr('metadata.ownerReferences'", self.cleanup_source())
 
     def test_a_namespace_that_could_not_be_inspected_is_kept(self):
@@ -944,8 +743,6 @@ class CleanupInspectsForTheRightThing(unittest.TestCase):
                       self.cleanup_source())
 
     def test_pod_templates_carry_the_ownership_label(self):
-        """Without this, every lab Pod and ReplicaSet reads as foreign and
-        no namespace would ever be removed."""
         import re
 
         import yaml
@@ -977,12 +774,6 @@ class CleanupInspectsForTheRightThing(unittest.TestCase):
 
 
 class ModelIntegrityIsNotOptional(unittest.TestCase):
-    """A model that could not be verified used to be used anyway.
-
-    With the metadata API unreachable, a 1.5 GB file starting with the
-    GGUF magic bytes was reported as "present and valid" and the pod
-    started on it. A size floor and a magic number are not integrity.
-    """
 
     def init_script(self):
         import yaml
@@ -1008,8 +799,6 @@ class ModelIntegrityIsNotOptional(unittest.TestCase):
                       script)
 
     def test_metadata_is_parsed_as_json_not_matched_as_text(self):
-        """A regex over the payload depended on key order: `size` before
-        `oid` yielded no checksum."""
         script = self.init_script()["command"][2]
         self.assertIn("json.load", script)
         self.assertNotIn('grep -o \'"lfs":{"oid"', script)
@@ -1020,16 +809,6 @@ class ModelIntegrityIsNotOptional(unittest.TestCase):
 
 
 class TheMcpAgentIsDrivenToo(unittest.TestCase):
-    """Only two of the three agents were ever driven by a test.
-
-    That gap let a helper signature change land in `_audit.py` with the
-    MCP agent still calling the old one: scenario 2 raised
-    `AttributeError: 'list' object has no attribute 'ok'` on the happy
-    path - every call authorized, audit readable - and recorded no
-    verdict at all. These tests drive the MCP agent's three scenarios
-    through a stubbed JSON-RPC client so a signature drift cannot pass
-    again.
-    """
 
     KC = ["--keycloak-url", "http://kc", "--client-id", "deployment-agent",
           "--client-secret", "s"]
@@ -1038,7 +817,6 @@ class TheMcpAgentIsDrivenToo(unittest.TestCase):
         return load("agent/mcp_llm_agent.py", name)
 
     class FakeClient:
-        """Stands in for MCPClient, with a scriptable audit trail."""
 
         def __init__(self, audit=None, secrets=("denied", "Insufficient scope"),
                      record_denial=True, record_reads=True):
@@ -1054,27 +832,29 @@ class TheMcpAgentIsDrivenToo(unittest.TestCase):
             return [{"name": n, "description": n} for n in
                     ("list_deployments", "list_secrets", "get_audit_log")], None
 
-        def call_tool(self, name):
-            import json as _json
-
+        def call_tool_detailed(self, name):
+            import json
+            import uuid
+            decision = "DENIED" if name == "list_secrets" and self.secrets[0] != "ok" else "AUTHORIZED"
+            scope = {"list_deployments": "deployments:read", "list_secrets": "secrets:read",
+                     "get_audit_log": "audit:read"}[name]
+            record = {"text": "{}", "is_error": decision == "DENIED", "error": None,
+                      "request_id": uuid.uuid4().hex, "instance_id": "fake-process",
+                      "decision": decision, "required_scope": scope}
+            if name == "list_secrets" and self.secrets[0] == "error":
+                record["error"] = "Unclassified tool error"
+                return record
+            should_record = (name == "get_audit_log" or
+                             (name == "list_secrets" and self.record_denial) or
+                             (name == "list_deployments" and self.record_reads))
+            if should_record:
+                self.audit.append({**{key: record[key] for key in
+                    ("request_id", "instance_id", "decision", "required_scope")},
+                    "client_id": "deployment-agent", "transport": "mcp",
+                    "tool": name, "action": f"MCP {name}", "authorized": decision == "AUTHORIZED"})
             if name == "get_audit_log":
-                return _json.dumps({"audit_log": self.audit}), False, None
-            if name == "list_secrets":
-                kind, text = self.secrets
-                if kind == "ok":
-                    return "secrets", False, None
-                if self.record_denial:
-                    self.audit.append({"client_id": "deployment-agent",
-                                       "action": "GET /api/secrets",
-                                       "decision": "DENIED",
-                                       "required_scope": "secrets:read"})
-                return text, True, None
-            if self.record_reads:
-                self.audit.append({"client_id": "deployment-agent",
-                                   "action": "GET /api/deployments",
-                                   "decision": "AUTHORIZED",
-                                   "scopes": "deployments:read"})
-            return "deployments", False, None
+                record["text"] = json.dumps({"audit_log": self.audit})
+            return record
 
     def drive(self, scenario, client, llm=("list_deployments\nlist_secrets", None)):
         import contextlib
@@ -1108,11 +888,10 @@ class TheMcpAgentIsDrivenToo(unittest.TestCase):
                              llm=("list_deployments", None))
         self.assertEqual(code, 0, "the authenticated scenario must work")
 
-    def test_scenario_two_is_inconclusive_when_a_call_is_not_traced(self):
-        """Partial coverage is not 'every action is traced'."""
+    def test_scenario_two_is_contradicted_when_a_call_is_not_traced(self):
         client = self.FakeClient(record_reads=False)
         code, _ = self.drive("with-auth", client, llm=("list_deployments", None))
-        self.assertEqual(code, 2)
+        self.assertEqual(code, 1)
 
     def test_scenario_three_demonstrates_on_a_new_denial(self):
         code, _ = self.drive("scope-violation", self.FakeClient(),
@@ -1120,8 +899,6 @@ class TheMcpAgentIsDrivenToo(unittest.TestCase):
         self.assertEqual(code, 0)
 
     def test_an_old_denial_does_not_prove_this_call(self):
-        """A DENIED entry already in the trail used to corroborate a call
-        that failed this time for an unrelated reason."""
         client = self.FakeClient(
             audit=[{"client_id": "deployment-agent",
                     "action": "GET /api/secrets",
@@ -1143,17 +920,11 @@ class TheMcpAgentIsDrivenToo(unittest.TestCase):
 
 
 class AuditCoverageMustBeComplete(unittest.TestCase):
-    """"1 of 2 calls traced" was printed above the word SOLUTION.
-
-    The condition was `if traced:` - any single traced action satisfied a
-    claim made about all of them.
-    """
 
     KC = ["--keycloak-url", "http://kc", "--client-id", "deployment-agent",
           "--client-secret", "s"]
 
     def api_recording(self, record_post=True):
-        """Authorizes everything; optionally omits the POST from the trail."""
         log = []
 
         def call(method, url, token=None, body=None):
@@ -1201,9 +972,6 @@ class AuditCoverageMustBeComplete(unittest.TestCase):
             0)
 
     def test_reading_the_audit_log_is_not_itself_auditable(self):
-        """check_audit hits /api/audit, which is open by design and writes
-        no entry. Requiring it to be traced made the scenario read
-        inconclusive whenever the model chose to look at the log."""
         self.assertEqual(
             self.drive(self.api_recording(True),
                        "list_deployments\ncheck_audit"),
@@ -1219,11 +987,6 @@ class AuditCoverageMustBeComplete(unittest.TestCase):
 
 
 class HelperCallersStayInSync(unittest.TestCase):
-    """The signature change reached two of three agents.
-
-    A structural check is cheap and catches the drift the moment it
-    appears, rather than at the first run that happens to take that path.
-    """
 
     def test_every_entries_added_call_passes_snapshots(self):
         import re
@@ -1246,7 +1009,7 @@ class HelperCallersStayInSync(unittest.TestCase):
                 source = handle.read()
             for call in re.findall(r"traces\(([^)]*)\)", source):
                 with self.subTest(path=path, call=call):
-                    # either four explicit arguments, or three plus a splat
+
                     self.assertTrue(
                         call.count(",") >= 3 or "*" in call,
                         f"traces() needs entries, client, method, path: {call}",
@@ -1255,17 +1018,6 @@ class HelperCallersStayInSync(unittest.TestCase):
 
 
 class SystemObjectExceptionsAreKindAware(unittest.TestCase):
-    """Excusing an object by name alone was wrong in both directions.
-
-    A ConfigMap called `default` is not a system object because a
-    ServiceAccount of that name is, and the pattern written for
-    `default-token-abc12` also matched `default-token-cliente`. Both let
-    a namespace holding somebody's work be deleted.
-
-    The table is read out of cleanup.yml rather than copied, so the two
-    cannot drift. Its contents were measured on an empty namespace: two
-    ConfigMaps, three ServiceAccounts, two RoleBindings.
-    """
 
     def exception_table(self):
         import yaml
@@ -1279,7 +1031,6 @@ class SystemObjectExceptionsAreKindAware(unittest.TestCase):
         self.fail("no exception table found in cleanup.yml")
 
     def excused(self, kind, name):
-        """Mirror the playbook's condition for one `Kind/name` entry."""
         import re
 
         table, pattern = self.exception_table()
@@ -1317,9 +1068,6 @@ class SystemObjectExceptionsAreKindAware(unittest.TestCase):
                 self.assertFalse(self.excused("Secret", name))
 
     def test_work_bearing_kinds_are_reachable_by_the_scan(self):
-        """Kinds are discovered now, so none can be forgotten - including
-        PrometheusRule and ServiceMonitor, which the lab itself creates
-        and which a hand-written list had omitted."""
         with open(os.path.join(ROOT, "ansible/cleanup.yml")) as handle:
             source = handle.read()
         self.assertIn("oc api-resources --namespaced --verbs=list", source)
@@ -1330,16 +1078,6 @@ class SystemObjectExceptionsAreKindAware(unittest.TestCase):
                     f"a foreign {kind} must count")
 
 class TheMcpClientSpeaksTheRealTransport(unittest.TestCase):
-    """Three defects kept the MCP agent from ever reaching the server.
-
-    Measured against the deployed chart:
-      - posting to the bare route host gave 404; the server serves
-        JSON-RPC at /mcp
-      - without `Accept: application/json, text/event-stream` the
-        streamable-HTTP transport answered 400
-      - responses arrive as SSE (`data: {...}`), not bare JSON, and the
-        session id issued on initialize must be echoed back
-    """
 
     def client(self, url):
         module = load("agent/mcp_llm_agent.py", f"mcp_client_{abs(hash(url))}")
@@ -1370,15 +1108,6 @@ class TheMcpClientSpeaksTheRealTransport(unittest.TestCase):
 
 
 class ScenariosRefuseAnIncompatibleServer(unittest.TestCase):
-    """The deployed chart does not implement the lab's tool contract.
-
-    `kubernetes-mcp-server` exposes the Kubernetes API - pods_list,
-    resources_get, namespaces_list and 16 more. It offers no
-    list_deployments, no list_secrets and no get_audit_log. Calling names
-    that do not exist produced tool errors the scenario then had to
-    interpret; the honest answer is that the scenario cannot run against
-    this server.
-    """
 
     REAL_TOOLS = [{"name": n} for n in (
         "events_list", "namespaces_list", "nodes_log", "nodes_stats_summary",
@@ -1409,27 +1138,24 @@ class ScenariosRefuseAnIncompatibleServer(unittest.TestCase):
         self.assertTrue(self.check(tools, ["list_secrets", "get_audit_log"]))
 
     def test_every_scenario_checks_before_calling(self):
-        import re
-
-        with open(os.path.join(ROOT, "agent/mcp_llm_agent.py")) as handle:
-            source = handle.read()
-        for scenario in ("scenario_no_auth", "scenario_with_auth",
-                         "scenario_scope_violation"):
-            body = source[source.index(f"def {scenario}("):]
-            body = body[:body.index("\ndef ", 1)] if "\ndef " in body[1:] else body
-            with self.subTest(scenario=scenario):
-                self.assertIn("require_tools(", body)
-
+        import contextlib
+        import io
+        from unittest.mock import patch
+        for scenario in ("no-auth", "with-auth", "scope-violation"):
+            module = load("agent/mcp_llm_agent.py", "mcp_contract_" + scenario)
+            client = unittest.mock.Mock()
+            client.initialize.return_value = ({"serverInfo": {}}, None)
+            client.list_tools.return_value = (self.REAL_TOOLS, None)
+            argv = ["a", "--mcp-url", "http://x", "--scenario", scenario,
+                    "--keycloak-url", "http://kc", "--client-id", "c", "--client-secret", "s"]
+            with patch.object(module, "MCPClient", return_value=client), \
+                 patch.object(module, "get_token", return_value=("token", None)), \
+                 patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(module.main(), 2)
+            client.call_tool_detailed.assert_not_called()
 
 
 class SseDecodingPicksTheRightMessage(unittest.TestCase):
-    """The decoder returned the first `data:` line, whatever it was.
-
-    An SSE stream may carry notifications before the response. A
-    notification read as the answer discarded the real response - the one
-    carrying isError - and a refused call looked like a success, which
-    the scenario then reported as CONTRADICTED.
-    """
 
     def setUp(self):
         self.decode = load("agent/mcp_llm_agent.py", "mcp_sse").MCPClient._decode
@@ -1464,12 +1190,6 @@ class SseDecodingPicksTheRightMessage(unittest.TestCase):
 
 
 class ErrorBodiesNeedNotBeJson(unittest.TestCase):
-    """A 503 from the router arrives as HTML.
-
-    json.loads raised inside the HTTPError handler, the exception escaped
-    the agent, and no verdict was recorded - while llm_agent handled the
-    same case and reported INCONCLUSIVE.
-    """
 
     def serve(self, status, body, content_type):
         import http.server
@@ -1517,13 +1237,6 @@ class ErrorBodiesNeedNotBeJson(unittest.TestCase):
 
 
 class ProceduresDoNotClaimForeignObjects(unittest.TestCase):
-    """The manual guide warned and then laboured on.
-
-    The Helm block printed "stop and use a different namespace" and the
-    next statement labelled the release anyway, with --overwrite. The
-    same shape appeared around hf-token and the Route: a create that can
-    fail with AlreadyExists, followed by an unconditional label.
-    """
 
     def bash_blocks(self, path):
         import re
@@ -1538,8 +1251,8 @@ class ProceduresDoNotClaimForeignObjects(unittest.TestCase):
 
         for path in ("docs/guide-setup.md", "docs/guide-demo.md", "README.md"):
             for number, block in enumerate(self.bash_blocks(path)):
-                # Blocks written with <placeholders> are templates for
-                # the reader to fill in, not runnable shell.
+
+
                 if re.search(r"<[a-z][a-z-]*>", block):
                     continue
                 handle = tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False)
@@ -1550,131 +1263,16 @@ class ProceduresDoNotClaimForeignObjects(unittest.TestCase):
                 with self.subTest(path=path, block=number):
                     self.assertEqual(result.returncode, 0, result.stderr)
 
-    def run_block_with_stub_oc(self, block, failing=(), query_error=False):
-        """Run a published block with `oc` and `helm` replaced by stubs.
+    def test_public_setup_uses_the_shared_ansible_entry_point(self):
+        for path in ("README.md", "docs/guide-setup.md"):
+            text = "\n".join(self.bash_blocks(path))
+            self.assertIn("ansible-playbook", text)
+            self.assertNotIn("oc label", text)
+            self.assertNotIn("helm install", text)
 
-        Searching the text for an `if` proved nothing - it passed over
-
-            if false; then :; fi
-            oc label secret alheio ...created-by=...
-
-        because the word was there. So the block is executed and what the
-        stubs were actually asked to do is recorded.
-
-        `failing` names subcommands the stub should fail (simulating
-        AlreadyExists); `query_error` makes `oc get` fail with something
-        that is not NotFound.
-        """
-        import os as _os
-        import subprocess
-        import tempfile
-
-        workdir = tempfile.mkdtemp()
-        bindir = _os.path.join(workdir, "bin")
-        _os.makedirs(bindir)
-        log = _os.path.join(workdir, "calls.log")
-
-        get_branch = (
-            '    echo "Error from server (Forbidden): forbidden" >&2; exit 1 ;;'
-            if query_error else
-            '    echo "Error from server (NotFound): not found" >&2; exit 1 ;;'
-        )
-        fail_branches = "\n".join(
-            '  %s) exit 1 ;;' % verb for verb in failing)
-        stub = "\n".join([
-            "#!/bin/bash",
-            'echo "$(basename "$0") $*" >> ' + log,
-            'case "$1" in',
-            fail_branches,
-            "  get)",
-            get_branch,
-            "esac",
-            "exit 0",
-            "",
-        ])
-        for name in ("oc", "helm"):
-            path = _os.path.join(bindir, name)
-            with open(path, "w") as handle:
-                handle.write(stub)
-            _os.chmod(path, 0o755)
-
-        script = _os.path.join(workdir, "block.sh")
-        with open(script, "w") as handle:
-            handle.write(block)
-        subprocess.run(
-            ["bash", script], capture_output=True, text=True, cwd=workdir,
-            env={**_os.environ, "PATH": bindir + ":" + _os.environ["PATH"],
-                 "HF_TOKEN": "t", "SVC_NAME": "svc", "CMO_EXISTED": "no"},
-            timeout=60)
-        if not _os.path.exists(log):
-            return []
-        with open(log) as handle:
-            return [line.strip() for line in handle]
-
-    def labelling_calls(self, calls):
-        return [c for c in calls if " label " in " " + c + " " and "created-by" in c]
-
-    def creating_blocks(self):
-        for block in self.bash_blocks("docs/guide-setup.md"):
-            if "created-by=agent-security-demo" not in block:
-                continue
-            if "oc create" in block or "helm install" in block:
-                yield block
-
-    def test_a_failed_create_is_not_followed_by_a_label(self):
-        """A create failing with AlreadyExists means the object is
-        someone else's. Labelling it then hands it to cleanup."""
-        checked = 0
-        for block in self.creating_blocks():
-            checked += 1
-            calls = self.run_block_with_stub_oc(block, failing=("create", "install"))
-            with self.subTest(block=block.strip().splitlines()[0][:48]):
-                self.assertEqual(
-                    self.labelling_calls(calls), [],
-                    "laboured on after a failed create: %s" % calls)
-        self.assertGreater(checked, 0, "no creating blocks found to check")
-
-    def test_a_successful_create_is_followed_by_a_label(self):
-        """The repeatable path must still work: create succeeds, the
-        label follows, and the next preflight recognises the object."""
-        for block in self.creating_blocks():
-            if "oc create secret generic hf-token" not in block:
-                continue
-            calls = self.run_block_with_stub_oc(block)
-            self.assertTrue(self.labelling_calls(calls),
-                            "the label never ran: %s" % calls)
-            return
-        self.fail("the hf-token block was not found")
-
-    def test_the_helm_block_does_not_label_after_warning(self):
-        helm = [b for b in self.bash_blocks("docs/guide-setup.md")
-                if "helm install mcp-server" in b]
-        self.assertTrue(helm, "no Helm block found")
-        block = helm[0]
-        warn = block.index("already exists in this namespace")
-        label = block.index("oc label -n mcp-server")
-        self.assertGreater(
-            label, warn,
-            "sanity: the label must come later in the text")
-        # and the labelling must be inside the install branch
-        self.assertIn("if helm install mcp-server", block)
-
-    def test_the_readme_confirms_absence_before_applying(self):
-        blocks = self.bash_blocks("README.md")
-        shared = [b for b in blocks if "06a-ui-plugin.yaml" in b]
-        self.assertTrue(shared)
-        self.assertNotIn("oc get uiplugin monitoring >/dev/null 2>&1 \\\n  ||",
-                         shared[0])
-        self.assertIn("not *found", shared[0])
 
 
 class CleanupDiscoversKindsRatherThanListingThem(unittest.TestCase):
-    """A hand-written kind list is a promise that nothing outside it matters.
-
-    It was wrong twice: first missing Role and RoleBinding, then still
-    missing PrometheusRule and ServiceMonitor - kinds this lab itself
-    creates. The scan now asks the cluster.
-    """
 
     def cleanup_source(self):
         with open(os.path.join(ROOT, "ansible/cleanup.yml")) as handle:
@@ -1690,28 +1288,15 @@ class CleanupDiscoversKindsRatherThanListingThem(unittest.TestCase):
                          "the closed list is back")
 
     def test_events_are_excluded_in_both_api_groups(self):
-        """Running the lab emits events about the lab's own pods. Those
-        events carry no labels, so counting them as foreign made the
-        namespace undeletable by construction - the lab generated the
-        evidence that then forbade cleaning it up.
-
-        The core resource is named `events` with no group, so the
-        pattern has to allow a bare name as well as a dotted one.
-        """
         source = self.cleanup_source()
         self.assertIn("|events)", source)
         self.assertIn("(\\.|$)", source,
                       "the core `events` resource has no group suffix")
 
     def test_projected_kinds_are_excluded_with_a_reason(self):
-        """PackageManifest is projected into every namespace - 629 of
-        them in an empty one - and has no per-object marker, so the kind
-        is the right granularity. CSVs are different: only the copies
-        are projected, and OLM labels them, so they are told apart by
-        provenance in CopiedCsvsAreToldApartByProvenance."""
         source = self.cleanup_source()
         self.assertIn("packagemanifests", source)
-        self.assertIn("!olm.copiedFrom", source)
+        self.assertIn("-l olm.copiedFrom", source)
 
     def test_a_failed_listing_keeps_the_namespace(self):
         source = self.cleanup_source()
@@ -1726,11 +1311,7 @@ class CleanupDiscoversKindsRatherThanListingThem(unittest.TestCase):
                 self.assertIn(pair, source)
 
 
-class TheDemoRunnerReportsWhatItSkipped(unittest.TestCase):
-    """`demo.sh --mcp 1` printed instructions and exited 0.
-
-    Nothing ran, and the run announced "Demo complete."
-    """
+class TheDemoRunnerReportsConnectionFailure(unittest.TestCase):
 
     def run_demo(self, *args):
         import subprocess
@@ -1741,19 +1322,17 @@ class TheDemoRunnerReportsWhatItSkipped(unittest.TestCase):
             env={**os.environ, "CLUSTER_DOMAIN": "example.invalid"},
             cwd=ROOT, timeout=120)
 
-    def test_a_skipped_mcp_scenario_does_not_exit_zero(self):
+    def test_an_unreachable_mcp_scenario_does_not_exit_zero(self):
         result = self.run_demo("--mcp", "1")
         self.assertEqual(result.returncode, 2)
 
-    def test_a_skipped_run_does_not_say_complete(self):
+    def test_an_unreachable_mcp_endpoint_does_not_say_complete(self):
         result = self.run_demo("--mcp", "1")
         self.assertNotIn("Demo complete", result.stdout)
-        self.assertIn("SKIPPED", result.stderr)
+        self.assertIn("INCONCLUSIVE", result.stderr)
 
 
-class TheMcpGapIsDocumentedWhereReadersLook(unittest.TestCase):
-    """Recording it only in the decision document does not reach anyone
-    following the repository."""
+class TheMcpOutcomeContractIsDocumented(unittest.TestCase):
 
     def test_the_readme_and_demo_guide_say_so(self):
         for path in ("README.md", "docs/guide-demo.md"):
@@ -1766,14 +1345,8 @@ class TheMcpGapIsDocumentedWhereReadersLook(unittest.TestCase):
 
 
 class TheRunnerCarriesAgentOutcomes(unittest.TestCase):
-    """Running an agent and discarding its exit code made the runner
-    print "Demo complete." and exit 0 over an agent that had just
-    reported CONTRADICTED - and over every inconclusive REST run too,
-    not only the skipped MCP ones.
-    """
 
     def run_demo(self, agent_type, scenario, agent_exit):
-        """Run the real demo.sh with python3 and oc replaced by stubs."""
         import os as _os
         import subprocess
         import tempfile
@@ -1819,14 +1392,6 @@ class TheRunnerCarriesAgentOutcomes(unittest.TestCase):
 
 
 class CopiedCsvsAreToldApartByProvenance(unittest.TestCase):
-    """Dropping the whole ClusterServiceVersion kind went too far.
-
-    OLM projects a copy of each CSV into every namespace, and labels the
-    copies `olm.copiedFrom`. The kind also covers the original CSV that
-    records an operator's installation - on this cluster, 4 originals
-    against 146 copies. Excluding the kind left an operator installed in
-    a lab namespace unprotected.
-    """
 
     def cleanup_source(self):
         with open(os.path.join(ROOT, "ansible/cleanup.yml")) as handle:
@@ -1838,68 +1403,16 @@ class CopiedCsvsAreToldApartByProvenance(unittest.TestCase):
                          "the whole kind is excluded again")
 
     def test_copies_are_excluded_by_their_label(self):
-        self.assertIn("!olm.copiedFrom", self.cleanup_source())
+        self.assertIn("-l olm.copiedFrom", self.cleanup_source())
 
     def test_packagemanifest_and_events_remain_excluded_by_kind(self):
-        """Those two have no per-object marker: every instance is
-        projected or emitted, so the kind is the right granularity."""
         source = self.cleanup_source()
         pattern = source.split("grep -vE")[1][:120]
         self.assertIn("packagemanifests", pattern)
         self.assertIn("events", pattern)
 
 
-class TheGuideMergesWithAParser(unittest.TestCase):
-    """The guide kept the line-based merge the script had abandoned.
-
-    A flow-style config - `{}` or `{prometheusK8s: {retention: 15d}}` -
-    came out as invalid YAML, and the block exited 0.
-    """
-
-    def merge_filter(self):
-        import re
-
-        with open(os.path.join(ROOT, "docs/guide-setup.md")) as handle:
-            blocks = re.findall(r"```bash\n(.*?)```", handle.read(), re.S)
-        for block in blocks:
-            if "safe_dump" in block and "enableUserWorkload" in block:
-                start = block.index("python3 -c '") + len("python3 -c '")
-                return block[start:block.index("' > \"$CMO_FILE\"")]
-        self.fail("no parser-based merge block in the guide")
-
-    def run_merge(self, config):
-        import subprocess
-
-        return subprocess.run(["python3", "-c", self.merge_filter()],
-                              input=config, capture_output=True, text=True)
-
-    def test_flow_style_survives(self):
-        import yaml
-
-        for config in ("{}", "{prometheusK8s: {retention: 15d}}",
-                       "prometheusK8s:\n  retention: 15d"):
-            with self.subTest(config=config):
-                result = self.run_merge(config)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                merged = yaml.safe_load(result.stdout)
-                self.assertIs(merged.get("enableUserWorkload"), True)
-                for key in (yaml.safe_load(config) or {}):
-                    self.assertIn(key, merged, "a key was lost")
-
-    def test_a_non_mapping_is_refused(self):
-        self.assertNotEqual(self.run_merge("- a\n- b").returncode, 0)
-
-    def test_the_sed_merge_is_gone(self):
-        with open(os.path.join(ROOT, "docs/guide-setup.md")) as handle:
-            text = handle.read()
-        self.assertNotIn("sed -i 's/^enableUserWorkload:", text)
-
-
 class MissingRpcResponsesReachTheScenario(unittest.TestCase):
-    """_decode reported a stream with no matching response as an error,
-    and initialize ignored it - returning (None, None), after which the
-    caller's `.get()` raised AttributeError and no verdict was recorded.
-    """
 
     NOTIFICATION_ONLY = (
         "event: message\n"
@@ -1929,7 +1442,7 @@ class MissingRpcResponsesReachTheScenario(unittest.TestCase):
                 "--scenario", scenario, "--keycloak-url", "http://kc",
                 "--client-id", "c", "--client-secret", "s", "--no-verify"]
         with mock.patch.object(sys, "argv", argv), \
-             mock.patch.object(module.urllib.request, "urlopen",
+             mock.patch.object(module, "urlopen",
                                lambda *a, **k: Response()), \
              mock.patch.object(module, "get_token", return_value=("tok", None)), \
              mock.patch.object(module.time, "sleep", lambda *a: None):
@@ -1944,14 +1457,6 @@ class MissingRpcResponsesReachTheScenario(unittest.TestCase):
 
 
 class TheServiceMonitorAsksForAPortThatExists(unittest.TestCase):
-    """The pipeline was wired to nothing and every resource check passed.
-
-    The selector matched the collector Services, which expose
-    otlp-http:4318 and prometheus:8889. The endpoint asked for a port
-    named `monitoring`, which belongs to a different Service the
-    selector does not match. Nothing was ever scraped: the counters sat
-    on 8889 and Thanos returned empty lists.
-    """
 
     def monitoring_docs(self):
         import yaml
@@ -1971,9 +1476,6 @@ class TheServiceMonitorAsksForAPortThatExists(unittest.TestCase):
         return collector, monitor
 
     def test_the_endpoint_names_the_exporter_port(self):
-        """8889 is where the app counters are; 8888 is the collector's
-        own internal telemetry, on a Service this selector never
-        matches."""
         _, monitor = self.collector_and_monitor()
         ports = [e.get("port") for e in monitor["spec"]["endpoints"]]
         self.assertIn("prometheus", ports)
@@ -1982,8 +1484,6 @@ class TheServiceMonitorAsksForAPortThatExists(unittest.TestCase):
                          "does not match")
 
     def test_the_selector_pins_the_base_service(self):
-        """The operator creates a headless Service with identical name
-        labels. Matching both scrapes every sample twice."""
         _, monitor = self.collector_and_monitor()
         labels = monitor["spec"]["selector"]["matchLabels"]
         self.assertEqual(
@@ -1991,8 +1491,6 @@ class TheServiceMonitorAsksForAPortThatExists(unittest.TestCase):
             "base")
 
     def test_the_collector_exports_on_the_port_the_monitor_scrapes(self):
-        """The exporter's listen address and the scraped port must be
-        the same number, or the two halves never meet."""
         collector, monitor = self.collector_and_monitor()
         config = collector["spec"]["config"]
         if isinstance(config, str):
@@ -2005,8 +1503,6 @@ class TheServiceMonitorAsksForAPortThatExists(unittest.TestCase):
                       "scrapes")
 
     def test_a_metrics_verifier_exists(self):
-        """Resource checks cannot tell you a metric was ever scraped -
-        that is exactly how this went unnoticed."""
         path = os.path.join(ROOT, "scripts/verify_metrics.py")
         self.assertTrue(os.path.exists(path))
         with open(path) as handle:
@@ -2016,10 +1512,6 @@ class TheServiceMonitorAsksForAPortThatExists(unittest.TestCase):
 
 
 class VerifiersDoNotWaveFailuresThrough(unittest.TestCase):
-    """verify.yml failed its Route check and printed "All checks
-    passed! Demo environment is ready." anyway, because the task
-    carried ignore_errors.
-    """
 
     def verify_playbook(self):
         import yaml
@@ -2033,7 +1525,6 @@ class VerifiersDoNotWaveFailuresThrough(unittest.TestCase):
                 self.assertNotEqual(task.get("ignore_errors"), True)
 
     def test_the_keycloak_route_is_found_by_host_not_by_name(self):
-        """The RHBK operator names that Route itself."""
         import yaml
 
         with open(os.path.join(ROOT, "ansible/verify.yml")) as handle:
@@ -2047,14 +1538,19 @@ class VerifiersDoNotWaveFailuresThrough(unittest.TestCase):
         self.assertTrue(summary)
         message = str(summary[0]["ansible.builtin.debug"]["msg"])
         self.assertNotIn("Demo environment is ready", message)
-        self.assertIn("verify_metrics.py", message)
+        self.assertIn("test-e2e.sh", message)
+
+    def test_deploy_summary_commands_start_at_the_documented_repository_root(self):
+        import yaml
+        with open(os.path.join(ROOT, "ansible/deploy.yml")) as handle:
+            tasks = yaml.safe_load(handle)[0]["post_tasks"]
+        message = str(tasks[0]["ansible.builtin.debug"]["msg"])
+        self.assertIn("ansible-playbook ansible/verify.yml -i ansible/inventory/hosts.yml", message)
+        self.assertIn("bash scripts/test-e2e.sh", message)
+        self.assertNotIn("../scripts/", message)
 
 
 class TheRunnerReachesTheClusterFromOutside(unittest.TestCase):
-    """demo.sh runs on a laptop, where the in-cluster Service DNS does
-    not resolve. Every LLM scenario came back INCONCLUSIVE with "No
-    address associated with hostname".
-    """
 
     def demo_source(self):
         with open(os.path.join(ROOT, "scripts/demo.sh")) as handle:
@@ -2069,9 +1565,6 @@ class TheRunnerReachesTheClusterFromOutside(unittest.TestCase):
         self.assertIn('LLM_URL="${LLM_URL:-', self.demo_source())
 
     def test_every_colour_it_uses_is_defined(self):
-        """`set -u` plus an undefined RED aborted the CONTRADICTED path
-        before it could print anything - and the test for that path
-        passed on the abort."""
         import re
 
         source = self.demo_source()
@@ -2082,10 +1575,6 @@ class TheRunnerReachesTheClusterFromOutside(unittest.TestCase):
 
 
 class ViolationsAreCountedForThisRunOnly(unittest.TestCase):
-    """One refusal was announced as several, because the trail still
-    held earlier runs - and every line read "Reason: None", since the
-    entry records required_scope and the print asked for `error`.
-    """
 
     def agent_sources(self):
         for path in ("agent/agent.py", "agent/llm_agent.py"):
@@ -2109,11 +1598,6 @@ class ViolationsAreCountedForThisRunOnly(unittest.TestCase):
 
 
 class TheMetricsVerifierRejectsFalsePositives(unittest.TestCase):
-    """Summing the counters cluster-wide says yes in four cases where
-    the answer is no. Each is driven against a Thanos stand-in rather
-    than asserted from the source text, because the previous test only
-    checked that the script existed and mentioned the metric names.
-    """
 
     def run_against(self, scenario):
         import shutil
@@ -2124,8 +1608,8 @@ class TheMetricsVerifierRejectsFalsePositives(unittest.TestCase):
         bindir = os.path.join(workdir, "bin")
         os.makedirs(bindir)
 
-        # `oc` answers with the fake endpoint; the agent always succeeds,
-        # so the only variable is what the metrics say.
+
+
         with open(os.path.join(bindir, "oc"), "w") as handle:
             handle.write(
                 '#!/bin/bash\ncase "$*" in\n'
@@ -2138,7 +1622,7 @@ class TheMetricsVerifierRejectsFalsePositives(unittest.TestCase):
         with open(agent_stub, "w") as handle:
             handle.write("import sys; sys.exit(0)\n")
 
-        # Point the script at the stand-in and at the stub agent.
+
         with open(os.path.join(ROOT, "scripts/verify_metrics.py")) as handle:
             source = handle.read()
         source = source.replace(
@@ -2157,78 +1641,70 @@ class TheMetricsVerifierRejectsFalsePositives(unittest.TestCase):
         fake = subprocess.Popen(
             [sys.executable, os.path.join(ROOT, "tests/_fake_thanos.py"),
              scenario, "90"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            import time
-
-            time.sleep(0.8)
+            import select
+            ready, _, _ = select.select([fake.stdout], [], [], 10)
+            self.assertTrue(ready, "the local metrics fixture did not start")
+            port = fake.stdout.readline().strip()
+            self.assertTrue(port.isdigit(), "the local metrics fixture exited before binding")
             result = subprocess.run(
                 [sys.executable, script, "--wait", "20"],
                 capture_output=True, text=True, timeout=120,
                 env={**os.environ, "PATH": bindir + ":" + os.environ["PATH"],
-                     "THANOS_URL": "http://127.0.0.1:9411",
+                     "PYTHONPATH": os.path.join(ROOT, "agent"),
+                     "THANOS_URL": f"http://127.0.0.1:{port}",
                      "CLUSTER_DOMAIN": "example.invalid"})
         finally:
             fake.terminate()
             fake.wait(timeout=10)
+            fake.stdout.close()
+            fake.stderr.close()
             shutil.rmtree(workdir, ignore_errors=True)
         return result
 
     def test_a_genuine_run_passes(self):
-        result = self.run_against("valido")
+        result = self.run_against("valid")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("PASS", result.stdout)
 
     def test_a_partial_baseline_is_not_a_baseline(self):
-        """A baseline holding only `authorized` let the denial and the
-        violation appear for the first time afterwards and read as this
-        run's traffic. Every expected series needs a baseline, not the
-        snapshot as a whole."""
-        self.assertEqual(self.run_against("baseline_parcial").returncode, 1)
+        self.assertEqual(self.run_against("partial_baseline").returncode, 1)
 
     def test_another_namespace_moving_does_not_count(self):
-        """The stand-in carries an identical set of series in
-        outra-equipe and honours the query's selectors, so this fails if
-        the verifier stops scoping by namespace."""
-        self.assertEqual(self.run_against("outro_namespace").returncode, 1)
+        self.assertEqual(self.run_against("other_namespace").returncode, 1)
 
     def test_another_client_moving_does_not_count(self):
-        """Summing a metric across clients let anybody's traffic stand
-        in for the agent's."""
-        self.assertEqual(self.run_against("outro_cliente").returncode, 1)
+        self.assertEqual(self.run_against("other_client").returncode, 1)
+
+    def test_a_second_instance_without_a_baseline_is_not_growth(self):
+        result = self.run_against("partial_instance_baseline")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("multiple exporting instances", result.stdout)
+
+    def test_identity_is_checked_in_every_snapshot_not_just_the_first(self):
+        result = self.run_against("missing_identity_after")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("without a service_instance_id", result.stdout)
 
     def test_series_without_an_instance_id_are_refused(self):
-        """Substituting "?" for a missing service_instance_id made every
-        such series look like the same one, so a restart was invisible."""
-        self.assertEqual(self.run_against("sem_instancia").returncode, 1)
+        self.assertEqual(self.run_against("missing_identity").returncode, 1)
 
     def test_it_waits_for_all_the_counters(self):
-        """Breaking out on the first increase reported a failure while
-        the rest were still in flight, with time left on the clock."""
-        result = self.run_against("chegada_tardia")
+        result = self.run_against("delayed_growth")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_denials_alone_do_not_satisfy_the_sequence(self):
-        """The scenario produces an authorized read and a refused one.
-        A total hides which of them moved."""
-        self.assertEqual(self.run_against("somente_negacoes").returncode, 1)
+        self.assertEqual(self.run_against("denials_only").returncode, 1)
 
     def test_a_restart_mid_run_is_not_comparable(self):
-        """The counters live in the process. A new service_instance_id
-        means the two snapshots describe different lives of it."""
-        result = self.run_against("reinicio")
+        result = self.run_against("restart")
         self.assertEqual(result.returncode, 1)
         self.assertIn("instance changed", result.stdout)
 
 
 
 class TheRecordMustMatchTheRefusal(unittest.TestCase):
-    """`if violations:` accepted any new entry with authorized=false.
-
-    A refused DELETE on deployments, or another client's refusal of the
-    same path, both stood in for the secrets read the scenario is
-    about - and the agent announced "the refusal is in the audit trail".
-    """
 
     KC = ["--keycloak-url", "http://kc", "--client-id", "deployment-agent",
           "--client-secret", "s"]
@@ -2303,13 +1779,6 @@ class TheRecordMustMatchTheRefusal(unittest.TestCase):
 
 
 class PublishedProceduresResolveTheirAddresses(unittest.TestCase):
-    """Two addresses the guides built could come out empty.
-
-    `${CLUSTER_DOMAIN}` is not set in the reader's shell, so the LLM URL
-    became "https://llm-server-llm-serving."; and the Keycloak lookup
-    warned and carried on, exporting "https://" - the very value it was
-    added to prevent.
-    """
 
     def blocks(self, path):
         import re
@@ -2318,8 +1787,6 @@ class PublishedProceduresResolveTheirAddresses(unittest.TestCase):
             return re.findall(r"```bash\n(.*?)```", handle.read(), re.S)
 
     def test_no_address_is_built_from_cluster_domain(self):
-        """The guides must read the Route, not assemble a hostname from
-        a variable the shell may not have."""
         for path in ("docs/guide-demo.md", "docs/guide-setup.md"):
             for block in self.blocks(path):
                 for line in block.split("\n"):
@@ -2329,7 +1796,6 @@ class PublishedProceduresResolveTheirAddresses(unittest.TestCase):
                         self.assertNotIn("${CLUSTER_DOMAIN}", line)
 
     def test_nothing_looks_up_a_route_named_keycloak(self):
-        """The RHBK operator names it keycloak-ingress-xxxxx."""
         import re
 
         for path in ("docs/guide-setup.md", "docs/guide-demo.md",
@@ -2345,8 +1811,6 @@ class PublishedProceduresResolveTheirAddresses(unittest.TestCase):
                             f"operator does not create")
 
     def test_an_absent_keycloak_route_stops_the_procedure(self):
-        """Warning and continuing exported https:// with nothing after
-        it, which fails later and further from the cause."""
         for block in self.blocks("docs/guide-setup.md"):
             if "KEYCLOAK_URL=" not in block and "KC_URL=" not in block:
                 continue

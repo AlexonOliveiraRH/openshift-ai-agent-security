@@ -1,411 +1,106 @@
-# Troubleshooting Guide
+# Troubleshooting
 
-## Summit Connect 2026 - Known Issues and Fixes
+Use the exact failing stage and its output. Keep tokens, secrets, and kubeconfig files out of tickets, screenshots, and repository files. Do not overwrite or relabel a resource merely because preflight reports a collision.
 
-This guide documents all issues encountered during the lab setup and their
-solutions. Each issue includes symptoms, root cause, and the fix.
+## Deployment or cleanup refuses an existing resource
 
----
-
-## Token Introspection Returns `active: false`
-
-### Symptoms
-
-- Agent gets a token from Keycloak successfully
-- When the Target API introspects the token, it returns `{"active": false}`
-- Agent receives `401 Unauthorized` with "Token is not active"
-- This happens only when the agent obtains the token via the external HTTPS
-  route but the Target API introspects via the internal HTTP service URL
-
-### Root Cause
-
-Keycloak derives the token issuer (`iss` claim) from the URL used to
-request the token. When the agent uses the external Route
-(`https://keycloak-keycloak.apps.example.com:443`), the issuer in the token is:
-
-```
-https://keycloak-keycloak.apps.example.com/realms/agents
-```
-
-But when the Target API calls the internal introspection endpoint
-(`http://keycloak-service.keycloak.svc:8080`), Keycloak sees the request
-as coming from `http://keycloak-service.keycloak.svc:8080` and expects
-the issuer to match. Since they differ, Keycloak marks the token as
-`active: false`.
-
-### Fix
-
-Add `X-Forwarded-Proto` and `X-Forwarded-Host` headers to the introspection
-request so Keycloak reconstructs the correct issuer:
-
-```python
-# In app.py verify_token():
-if KEYCLOAK_FRONTEND_HOSTNAME:
-    req.add_header("X-Forwarded-Proto", "https")
-    req.add_header("X-Forwarded-Host", KEYCLOAK_FRONTEND_HOSTNAME)
-```
-
-This works because the Keycloak CR has `proxy.headers: xforwarded` configured,
-which tells Keycloak to trust forwarded headers for issuer derivation.
-
-The `KEYCLOAK_FRONTEND_HOSTNAME` environment variable is set in the Target API
-deployment to the external Keycloak Route hostname (without the `https://` prefix).
-
-### Verification
+Inspect only the named resource and its ownership:
 
 ```bash
-# Get a token via external URL
-TOKEN=$(curl -sk -X POST "$KEYCLOAK_URL/realms/agents/protocol/openid-connect/token" \
-  -d "grant_type=client_credentials&client_id=deployment-agent&client_secret=deployment-agent-secret" \
-  | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
-
-# Test secured endpoint
-curl -sk "$SECURED_URL/api/deployments" -H "Authorization: Bearer $TOKEN"
-# Should return deployments, not "Token is not active"
+oc get deployment target-api-secured -n agent-demo -o jsonpath='{.metadata.labels}{"\n"}'
+oc get namespace agent-demo -o jsonpath='{.metadata.labels}{"\n"}'
 ```
 
----
+If it belongs to another workload, preserve it. Use an appropriate dedicated cluster or deliberately retarget the complete configuration. An ownership label is not permission to adopt an unrelated object.
 
-## HuggingFace Model Download Fails
+If cleanup cannot enumerate namespace contents, fix API access or discovery and rerun cleanup. Unknown contents must not be treated as empty.
 
-### Symptom 1: 401 Unauthorized
-
-The init container fails with HTTP 401 when downloading the model.
-
-**Root cause**: The model repository requires authentication.
-
-**Fix**: Create the HuggingFace token secret:
+## Pod is Pending or not Ready
 
 ```bash
-oc create secret generic hf-token --from-literal=token=$HF_TOKEN -n llm-serving
+oc get pods -n agent-demo
+oc get pods -n llm-serving
+oc get events -n llm-serving --sort-by=.lastTimestamp
+oc describe deployment llm-server -n llm-serving
+oc get pvc llm-models -n llm-serving
 ```
 
-Ensure the init container uses the token in the Authorization header:
+Check requests, available scheduling capacity, taints, quotas, PVC binding, and image pull access. Do not force-delete a pod to detach storage. Resolve storage attachment through the supported storage workflow and allow the owning controller to converge.
+
+## Model download or checksum fails
 
 ```bash
-curl -L -H "Authorization: Bearer $(cat /tmp/hf-token/token)" -o /models/model.gguf "$MODEL_URL"
+oc logs deployment/llm-server -n llm-serving -c download-model
 ```
 
-### Symptom 2: 404 Not Found
+A 401, 403, 404, or rate-limit response requires checking repository access, license terms, URL, and token permissions. If authentication is required, supply `HF_TOKEN` privately and reapply the `llm_server` role. The secret key expected by the manifest is `token`.
 
-The download URL returns 404.
+A missing or mismatched expected checksum must stop initialization. Do not skip validation to make the pod Ready. The download is verified before the temporary file becomes the model file. A checksum fetched from the same hosting service checks consistency, not independent publisher provenance.
 
-**Root cause**: Wrong repository or filename. The correct path for Granite
-4.2 3B Q4_K_M from bartowski is:
-
-```
-https://huggingface.co/bartowski/granite-4.2-3b-GGUF/resolve/main/granite-4.2-3b-Q4_K_M.gguf
-```
-
-Common mistakes:
-- Using `granite-4.2-3b-instruct-GGUF` (wrong repo name)
-- Using `granite-4.2-3b` without the `-GGUF` suffix
-
-### Symptom 3: Download hangs or fails on UBI-minimal
-
-**Root cause**: `ubi-minimal` uses `microdnf` which may fail to install
-`curl` due to yum cache issues.
-
-**Fix**: Use `registry.access.redhat.com/ubi9:latest` (full UBI9) instead of
-`ubi-minimal` for the init container.
-
----
-
-## PVC Multi-Attach Error
-
-### Symptoms
-
-```
-Warning  FailedAttachVolume  Multi-Attach error for volume "pvc-xxx"
-Volume is already exclusively attached to one node
-```
-
-### Root Cause
-
-The old ReplicaSet still has a pod running that holds the PVC. The new
-pod cannot attach the volume because it's ReadWriteOnce (RWO).
-
-### Fix
+## MCP initialization fails
 
 ```bash
-# Scale down old ReplicaSet
-oc get rs -n llm-serving
-oc scale rs/<old-replicaset-name> --replicas=0 -n llm-serving
-
-# If needed, force-delete the old pod
-oc delete pod <old-pod-name> -n llm-serving --force --grace-period=0
-
-# Verify new pod starts
-oc get pods -n llm-serving -w
+python3 scripts/verify-mcp.py --no-verify
+oc logs deployment/target-api-secured -n agent-demo --tail=80
 ```
 
----
+- HTTP 401: missing/inactive token or wrong MCP audience. Check the realm, client credentials, and audience mapper.
+- HTTP 503 from the application's authentication path: introspection is unavailable; this is not a scope denial.
+- HTTP 403 before tool dispatch: inspect the Origin header and configured allowlist.
+- HTTP 400/413: unsupported version, malformed protocol input, or oversized request.
+- Missing expected tools: confirm the URL is the demo application's `/mcp`, not a Kubernetes management server.
 
-## Perses Dashboard Not Visible in OpenShift Console
+Supported tools are `list_deployments`, `list_secrets`, and `get_audit_log`. `tools/list` exposes names; it does not grant execution permission.
 
-### Symptoms
+## Token issuance works, but introspection fails
 
-- No "Dashboards (Perses)" option under Observe in the OpenShift console
-- Or the dashboard list is empty
+Check the configured external RHBK hostname and internal Service endpoint:
 
-### Root Cause
+```bash
+oc get keycloak keycloak -n keycloak -o yaml
+oc get service keycloak-service -n keycloak
+```
 
-The UIPlugin must use `type: Monitoring` (not `type: Dashboards`). The
-`Monitoring` type is GA and automatically provisions the Perses server in
-the `openshift-operators` namespace. The `Dashboards` type is a separate
-feature with different behavior.
+The lab uses an internal HTTP introspection request and configured forwarded host/protocol headers. These settings must agree with the external issuer. Do not infer every `active: false` response is an issuer mismatch: expiration, audience, realm, credentials, and server policy can also matter.
 
-### Fix
+Reapply the documented identity/application configuration after correcting its source. In production, constrain trusted proxies and validate TLS; never trust arbitrary incoming forwarded headers.
 
-1. Verify the UIPlugin is correct:
+## Agent reports INCONCLUSIVE or CONTRADICTED
+
+`INCONCLUSIVE` means the evidence is insufficient: inference failed, no relevant tool was selected, transport failed, the audit trail could not be read, or the process changed. Inspect the preceding result rather than assuming authorization worked.
+
+`CONTRADICTED` means the observations violate the scenario's expected contract, such as an out-of-scope read succeeding or a valid same-process trail lacking the current decision. Preserve the output, reproduce sequentially, and inspect token scopes and application behavior.
+
+The prompt in scenario 3 requests secrets explicitly. Do not replace an absent model tool selection with a scripted success statement.
+
+The agents request `chat_template_kwargs: {enable_thinking: false}` from the included llama.cpp runtime so the output budget is used for the short tool list. They consume only the final `message.content`, never `reasoning_content`, and require `finish_reason: stop` with nonempty text. A truncated or empty answer is an inference failure, not an authorization decision. If you change the runtime or model, verify its chat-template behavior and final-answer contract before running the demo. See the [llama.cpp chat-completions API](https://github.com/ggml-org/llama.cpp/blob/b9994/tools/server/README.md#post-v1chatcompletions-openai-compatible-chat-completions-api).
+
+## Metrics absent or unexpectedly doubled
+
+```bash
+oc get svc -n agent-demo -l app.kubernetes.io/name=otel-collector-collector
+oc get servicemonitor otel-collector-monitor -n agent-demo -o yaml
+oc logs deployment/target-api-secured -n agent-demo --tail=80
+oc logs deployment/otel-collector-collector -n agent-demo --tail=80
+python3 scripts/verify_metrics.py --transport all
+```
+
+The application exports to port 4318. Prometheus scrapes the base Service's named `prometheus` port on 8889, not the Collector's internal telemetry port on 8888. Selecting both the base and headless Service can duplicate samples.
+
+Check `transport`, `client_id`, action, namespace, and `service_instance_id` before comparing counts. Old process series can remain visible during staleness windows. Do not clear Prometheus or restart the application as a baseline procedure.
+
+## Perses dashboard missing
 
 ```bash
 oc get uiplugin monitoring -o yaml
-# Should show: type: Monitoring, monitoring.perses.enabled: true
-# Annotation should show: api-support: GeneralAvailability
+oc get persesglobaldatasource thanos-querier-global-datasource -o yaml
+oc get persesdashboard agent-security -n agent-demo -o yaml
 ```
 
-2. Check the Perses server pod (runs in `openshift-operators`, not in your
-   application namespace):
+Use **Observe > Dashboards (Perses)** and project **agent-demo**. The UIPlugin must be type `Monitoring` with `monitoring.perses.enabled: true`. Dashboard fields belong under `spec.config`. Check availability conditions, user permissions, datasource resolution, and the COO documentation for your version.
 
-```bash
-oc get pods -n openshift-operators -l app.kubernetes.io/name=perses
-# Should show: perses-0   Running
-```
+The lab preserves existing shared objects. If an administrator-managed plugin or datasource is incompatible, coordinate its configuration with the owner. Do not install an upstream standalone Perses server as a substitute for the console integration.
 
-3. Check the PersesGlobalDatasource status:
+## Dashboard line is flat or an alert is inactive
 
-```bash
-oc get persesglobaldatasource thanos-querier-global-datasource \
-  -o jsonpath='{.status.conditions[?(@.type=="Available")].message}'
-# Should show: "GlobalDatasource (thanos-querier-global-datasource) created successfully"
-```
-
-4. Check the PersesDashboard status:
-
-```bash
-oc get persesdashboard agent-security -n agent-demo \
-  -o jsonpath='{.status.conditions[?(@.type=="Available")].message}'
-# Should show: "Dashboard (agent-security) created successfully"
-```
-
-5. If everything shows Available but the dashboard is not visible, do a hard
-   refresh of the console (Ctrl+Shift+R).
-
-### Common Mistakes
-
-- Using `UIPlugin type: Dashboards` instead of `type: Monitoring` - the
-  `Dashboards` type has different behavior and does not create the Perses
-  server automatically
-- Looking for the Perses pod in the application namespace (`agent-demo`) -
-  the COO deploys Perses in `openshift-operators`
-- Using `PersesDatasource` (namespace-scoped) instead of
-  `PersesGlobalDatasource` (cluster-scoped) for the Thanos Querier
-
----
-
-## MCP Server Route Points to Wrong Service
-
-### Symptoms
-
-The MCP Server route returns 503 or connection refused.
-
-### Root Cause
-
-When creating the route manually, the service name may not match the
-Helm-generated service name. The Helm chart typically creates a service
-named `mcp-server-kubernetes-mcp-server` (prefixed with the release name).
-
-### Fix
-
-```bash
-# Find the correct service name
-oc get svc -n mcp-server
-
-# Delete and recreate the route with the correct service
-oc delete route mcp-server -n mcp-server
-SVC_NAME=$(oc get svc -n mcp-server -o jsonpath='{.items[0].metadata.name}')
-oc create route edge mcp-server --service=$SVC_NAME -n mcp-server
-
-# Verify
-oc get route mcp-server -n mcp-server
-```
-
----
-
-## Keycloak Pod Not Ready
-
-### Symptoms
-
-The Keycloak pod stays in `0/1 Running` or `CrashLoopBackOff`.
-
-### Possible Causes
-
-1. **PostgreSQL not ready**: The RHBK operator deploys PostgreSQL as a
-   dependency. Wait for the PostgreSQL pod to be ready first.
-
-   ```bash
-   oc get pods -n keycloak -l app=postgresql-db
-   ```
-
-2. **Readiness probe failing**: The readiness probe hits `/realms/master`
-   which requires Keycloak to be fully initialized.
-
-   ```bash
-   oc describe pod -n keycloak -l app=keycloak
-   # Check Events section for probe failure details
-   ```
-
-3. **Insufficient resources**: Keycloak requires ~512Mi-1Gi RAM.
-
-   ```bash
-   oc describe node | grep -A5 "Allocated resources"
-   ```
-
-### Fix
-
-Wait for PostgreSQL first, then check Keycloak logs:
-
-```bash
-oc logs -n keycloak -l app=keycloak --tail=50
-```
-
-If the Keycloak CR is stuck, delete and recreate:
-
-```bash
-oc delete keycloak keycloak -n keycloak
-oc apply -f manifests/02-keycloak.yaml -n keycloak
-```
-
----
-
-## LLM Slow Inference
-
-### Symptoms
-
-LLM responses take 10-30 seconds. The agent scripts appear to hang.
-
-### Root Cause
-
-This is expected behavior. The llama.cpp server runs on CPU (Intel Xeon
-Silver 4314) without GPU acceleration. Granite 4.2 3B Q4_K_M achieves
-approximately:
-
-- **Prompt evaluation**: ~85 tokens/sec
-- **Token generation**: ~14.6 tokens/sec
-- **Typical response (50-100 tokens)**: 5-10 seconds
-
-### Mitigation
-
-- This performance is adequate for a 20-minute demo
-- Use shorter prompts and lower `max_tokens` (300 is sufficient)
-- Pre-warm the model by sending a test request before the demo
-- If too slow, fall back to `agent.py` which uses pre-scripted scenarios
-  (no LLM dependency)
-
-### Pre-warm Command
-
-```bash
-curl -sk "$LLM_URL/v1/chat/completions" \
-  -H "Content-Type: application/json" \
-  -d '{"messages":[{"role":"user","content":"hello"}],"max_tokens":5}'
-```
-
----
-
-## SSL Certificate Verification Errors
-
-### Symptoms
-
-```
-ssl.SSLCertVerificationError: [SSL: CERTIFICATE_VERIFY_FAILED]
-```
-
-### Root Cause
-
-OpenShift Routes use edge TLS termination with self-signed or internal CA
-certificates. The agent scripts cannot verify these certificates by default.
-
-### Fix
-
-Pass the `--no-verify` flag to all agent scripts:
-
-```bash
-python3 agent/llm_agent.py --target "$SECURED_URL" --scenario with-auth \
-  --keycloak-url "$KEYCLOAK_URL" --client-id deployment-agent \
-  --client-secret "$DEPLOY_SECRET" --no-verify
-```
-
-For programmatic use, this sets:
-
-```python
-ssl_context = ssl.create_default_context()
-ssl_context.check_hostname = False
-ssl_context.verify_mode = ssl.CERT_NONE
-```
-
-> **Note**: This is acceptable for a demo environment. In production,
-> configure proper TLS certificates and CA bundles.
-
----
-
-## Client Credentials Mismatch
-
-### Symptoms
-
-Token request returns 401 or "Invalid client credentials".
-
-### Root Cause
-
-The client secret configured in the `setup-realm.sh` script may not
-match the secret used in the agent command. This can happen if:
-
-1. The realm was configured multiple times (secrets regenerated)
-2. A different script was used to configure the realm
-
-### Fix
-
-Query the actual client secrets from Keycloak:
-
-```bash
-ADMIN_TOKEN=$(curl -sk -X POST "$KEYCLOAK_URL/realms/master/protocol/openid-connect/token" \
-  -d "grant_type=password&client_id=admin-cli&username=$ADMIN_USER&password=$ADMIN_PASS" \
-  | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
-
-# Get deployment-agent secret
-CLIENT_ID=$(curl -sk "$KEYCLOAK_URL/admin/realms/agents/clients" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
-  | python3 -c "import sys,json; print(next(c['id'] for c in json.load(sys.stdin) if c['clientId']=='deployment-agent'))")
-
-curl -sk "$KEYCLOAK_URL/admin/realms/agents/clients/$CLIENT_ID/client-secret" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
-  | python3 -c "import sys,json; print('Secret:', json.load(sys.stdin)['value'])"
-```
-
----
-
-## OpenShift Internal Registry "Removed"
-
-### Symptoms
-
-BuildConfig fails with `InvalidOutputReference` or pushing to the internal
-registry fails.
-
-### Root Cause
-
-The internal image registry may be in `Removed` management state (common
-in clusters without default storage).
-
-### Fix
-
-Enable the internal registry with emptyDir storage (for demo purposes):
-
-```bash
-oc patch configs.imageregistry.operator.openshift.io cluster \
-  --type merge \
-  --patch '{"spec":{"managementState":"Managed","storage":{"emptyDir":{}}}}'
-```
-
-> **Note**: emptyDir storage is ephemeral. Images are lost on registry pod
-> restart. For the demo, we use pre-built images from Quay.io with ConfigMap
-> code overrides, making the internal registry optional.
+A cumulative counter stays flat without matching traffic. Run the relevant scenario and allow for export, scrape, and refresh delays. An `increase(...[5m])` alert additionally needs a suitable sample window and rule evaluation. See [metrics acceptance](guide-validation-metrics.md) for a mechanical check.

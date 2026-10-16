@@ -13,6 +13,8 @@ spec:
       app: target-api-secured
   template:
     metadata:
+      annotations:
+        checksum/app-code: "{{ target_api_code_hash }}"
       labels:
         app.kubernetes.io/created-by: "{{ lab_owner_label }}"
         app: target-api-secured
@@ -20,17 +22,28 @@ spec:
       containers:
         - name: target-api
           image: {{ target_api_image }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 9090
+            initialDelaySeconds: 2
+            periodSeconds: 3
           resources:
-            # Without a request these pods are BestEffort: the scheduler
-            # places them anywhere and the kubelet evicts them first under
-            # memory pressure. That is a bad property for the two pods the
-            # talk demonstrates live.
+            # Requests provide a scheduling reservation for the application.
             requests:
               cpu: 50m
               memory: 128Mi
             limits:
               memory: 256Mi
           env:
+            - name: MCP_AUDIENCE
+              value: "{{ mcp_audience }}"
+            - name: MCP_RESOURCE_URL
+              value: "{{ mcp_resource_url or ('https://target-api-secured-' + ns_agent_demo + '.' + cluster_domain + '/mcp') }}"
+            - name: MCP_AUTHORIZATION_SERVER
+              value: "https://{{ keycloak_hostname or ('keycloak-keycloak.' + cluster_domain) }}/realms/{{ keycloak_realm }}"
+            - name: MCP_ALLOWED_ORIGINS
+              value: "{{ mcp_allowed_origins | join(',') }}"
             - name: REQUIRE_AUTH
               value: "true"
             - name: KEYCLOAK_URL

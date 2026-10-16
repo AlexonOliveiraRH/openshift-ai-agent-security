@@ -20,8 +20,8 @@
 - name: Warn if HF_TOKEN is not set
   ansible.builtin.debug:
     msg: >-
-      HF_TOKEN is not set. The model download will fail without it.
-      Set it with: export HF_TOKEN=<your-token>
+      HF_TOKEN is not set. Downloading the public model anonymously.
+      Set HF_TOKEN if your download requires authentication or higher rate limits.
   when: hf_token | length == 0
 
 - name: Apply LLM server manifest

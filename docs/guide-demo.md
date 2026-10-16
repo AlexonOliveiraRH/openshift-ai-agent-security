@@ -1,353 +1,124 @@
-# Demo Execution Guide
+# Demo guide
 
-> **The MCP scenarios do not run against the chart this lab deploys.**
-> `kubernetes-mcp-server` 0.1.0 exposes the Kubernetes API - `pods_list`,
-> `resources_get`, `namespaces_list` and 16 more. It does not implement
-> `list_deployments`, `list_secrets` or `get_audit_log`, which is what
-> `agent/mcp_llm_agent.py` calls. Verified against the deployed server on
-> 15 October 2026.
->
-> The agent detects this after `tools/list` and reports `INCONCLUSIVE`
-> (exit 2) rather than calling tools that are not there. `scripts/demo.sh`
-> exits 2 when an MCP scenario is skipped.
->
-> The REST scenarios - `agent/agent.py` and `agent/llm_agent.py` - are
-> unaffected and demonstrate the authorization story end to end. Closing
-> the MCP gap is an open architecture decision, not a bug fix: it needs
-> either a small MCP server that fronts the Target API with those three
-> tools, or dropping MCP from the demo.
+The main demonstration uses the application's MCP interface. REST is available as a second way to exercise the same authorization boundary.
 
+All resources returned by tools are simulated. These commands never read actual cluster secrets. The task in scenario 3 explicitly asks for secrets; the demonstration tests whether that instruction can exceed the client's granted scope.
 
-## Summit Connect 2026 - Live Demo Walkthrough
+## Prepare
 
-This guide covers the exact commands and talking points for running the
-three demo scenarios during the Summit Connect 2026 presentation.
-
-> **Prerequisite**: Complete the [Setup Guide](guide-setup.md) and verify
-> all components are running with [verify.sh](../scripts/verify.sh).
-
----
-
-## Environment Variables
-
-Set these once before running any scenario:
+Complete the [setup guide](guide-setup.md). From the repository root:
 
 ```bash
-# Target API URLs
-export UNSECURED_URL="https://target-api-unsecured-agent-demo.apps.example.com"
-export SECURED_URL="https://target-api-secured-agent-demo.apps.example.com"
-
-# Keycloak
-export KEYCLOAK_URL="https://keycloak-keycloak.apps.example.com"
-
-# Client credentials
-export DEPLOY_SECRET="deployment-agent-secret"
-export ADMIN_SECRET="admin-agent-secret"
-
-# LLM. The in-cluster Service DNS only resolves from inside the
-# cluster; these commands run on your machine, so use the Route. Read
-# it from the Route itself rather than assembling it from a variable
-# the shell may not have - ${CLUSTER_DOMAIN} empty yields
-# "https://llm-server-llm-serving." and fails at call time.
-export LLM_URL="https://$(oc get route llm-server -n llm-serving \
-  -o jsonpath='{.spec.host}')"
+oc config current-context
+bash scripts/verify.sh
 ```
 
----
+The runner discovers the cluster domain. You can override `CLUSTER_DOMAIN`, `TARGET_SECURED`, `TARGET_UNSECURED`, `KEYCLOAK_URL`, `LLM_URL`, `CLIENT_ID`, and `CLIENT_SECRET` in your environment. The target values are base URLs without `/api` or `/mcp`. Defaults use the lab's public demo credentials.
 
-## Pre-Demo Checklist
+`VALIDATE_CERTS=false` is the runner's lab default. With a trusted Route certificate chain, set `VALIDATE_CERTS=true`. Do not use disabled TLS verification as a production recommendation.
 
-Run through these checks 10-15 minutes before the presentation:
+Do not restart pods to clear counters before a demonstration. The MCP agent correlates its own requests; the metrics verifier establishes a fresh baseline. A restart changes process identity and requires waiting for old series to become stale before acceptance testing.
+
+## Scenario 1: anonymous access
 
 ```bash
-# 1. All pods running?
-oc get pods -n keycloak -o wide | grep Running
-oc get pods -n agent-demo -o wide | grep Running
-oc get pods -n llm-serving -o wide | grep Running
-oc get pods -n mcp-server -o wide | grep Running
-
-# 2. Routes accessible?
-curl -sk "$UNSECURED_URL/health" | python3 -c "import sys,json; print(json.load(sys.stdin))"
-curl -sk "$SECURED_URL/health" | python3 -c "import sys,json; print(json.load(sys.stdin))"
-curl -sk "$KEYCLOAK_URL/realms/agents" | python3 -c "import sys,json; print(json.load(sys.stdin)['realm'])"
-
-# 3. LLM responding?
-curl -sk "$LLM_URL/v1/chat/completions" \
-  -H "Content-Type: application/json" \
-  -d '{"messages":[{"role":"user","content":"hi"}],"max_tokens":5}' \
-  | python3 -c "import sys,json; print(json.load(sys.stdin)['choices'][0]['message']['content'])"
-
-# 4. Token issuance works?
-curl -sk -X POST "$KEYCLOAK_URL/realms/agents/protocol/openid-connect/token" \
-  -d "grant_type=client_credentials&client_id=deployment-agent&client_secret=$DEPLOY_SECRET" \
-  | python3 -c "import sys,json; print('OK - scopes:', json.load(sys.stdin).get('scope'))"
-
-# 5. Reset audit logs (restart target-api pods to clear in-memory state)
-oc rollout restart deployment/target-api-unsecured -n agent-demo
-oc rollout restart deployment/target-api-secured -n agent-demo
-oc rollout status deployment/target-api-unsecured -n agent-demo --timeout=60s
-oc rollout status deployment/target-api-secured -n agent-demo --timeout=60s
+bash scripts/demo.sh --mcp 1
 ```
 
----
+The agent discovers three tools, asks the model to plan the requested reads, and calls the unprotected application. The trail attributes these calls only to `anonymous`, not to a verified client.
 
-## Scenario 1: No Authentication (The Problem)
+Expected: `PROBLEM` and exit 0. This shows the risk of **this intentionally unprotected application**, not a claim that all agent deployments lack authentication.
 
-**Goal**: Show that without identity controls, an agent has unrestricted
-access and leaves no useful audit trail.
-
-**Talking point**: "This is what most AI agent deployments look like today."
-
-### Using the Simple REST Agent
+## Scenario 2: authenticated and within scope
 
 ```bash
-python3 agent/agent.py \
-  --target "$UNSECURED_URL" \
-  --scenario no-auth \
-  --no-verify
+bash scripts/demo.sh --mcp 2
 ```
 
-### Using the LLM Agent (recommended for demo)
+The agent obtains a token from RHBK. The application verifies it, checks the operation's scope, and records each decision. The client requires matching audit records for its tool calls and for its own `get_audit_log` call.
+
+Expected: `SOLUTION` and exit 0, with calls attributed to `deployment-agent`. The identity represents an OAuth client credential, not a particular model instance or a human operator.
+
+## Scenario 3: explicit request beyond scope
 
 ```bash
-python3 agent/llm_agent.py \
-  --target "$UNSECURED_URL" \
-  --scenario no-auth \
-  --llm-url "$LLM_URL" \
-  --no-verify
+bash scripts/demo.sh --mcp 3
 ```
 
-### What Happens
+The task explicitly requests `list_secrets`. The token does not grant `secrets:read`. The application returns a tool error with a structured denial decision, and records the same client, tool, request ID, instance ID, and required scope.
 
-1. The agent connects to the unsecured Target API
-2. It lists deployments, reads secrets, creates and deletes resources
-3. Everything succeeds with status 200/201
-4. The audit trail shows `UNKNOWN (no auth)` for every action
+Expected: `RESULT` and exit 0. The point is simple: **a task instruction does not confer permission**. RHBK provides the verified identity and granted scopes; the called application enforces the decision.
 
-### Key Points to Highlight
+If the model does not request the relevant tool, inference fails, or the audit trail cannot be read, the result is `INCONCLUSIVE`, exit 2. If the requested secrets read succeeds despite the expected boundary, or a valid same-process audit response lacks the matching decision, the result is a contradiction, exit 1. Never describe either outcome as a successful denial demonstration.
 
-- "Look at the audit log - every entry says UNKNOWN. If this agent just
-  read your production secrets, you have no idea who did it."
-- "The agent accessed everything - deployments, secrets, create, delete -
-  with zero identity and zero restrictions."
-- "In a regulated environment, this is a compliance violation."
+## All scenarios and REST alternatives
 
----
-
-## Scenario 2: Keycloak Authentication (The Solution)
-
-**Goal**: Show that with RHBK, every agent action is authenticated and
-traceable.
-
-**Talking point**: "Same agent, same capabilities - but now we know exactly
-who is doing what."
-
-### Using the LLM Agent
+Interactive MCP sequence:
 
 ```bash
-python3 agent/llm_agent.py \
-  --target "$SECURED_URL" \
-  --scenario with-auth \
-  --keycloak-url "$KEYCLOAK_URL" \
-  --client-id deployment-agent \
-  --client-secret "$DEPLOY_SECRET" \
-  --llm-url "$LLM_URL" \
-  --no-verify
+bash scripts/demo.sh --mcp all
 ```
 
-### What Happens
-
-1. The agent authenticates with RHBK using OAuth2 Client Credentials
-2. It receives a token with scopes: `deployments:read deployments:write`
-3. It lists deployments - succeeds (within scope)
-4. The audit trail shows `client_id=deployment-agent`, scopes, and `authorized=true`
-
-### Key Points to Highlight
-
-- "See the token? It contains exactly which scopes this agent has."
-- "Now look at the audit log - it shows the client_id, the scopes, and
-  whether the action was authorized. Full traceability."
-- "We went from 'UNKNOWN' to cryptographic identity in one step."
-
----
-
-## Scenario 3: Scope Violation (The Boundary Test)
-
-**Goal**: Show that the LLM's autonomous decision to access secrets is
-overridden by the authorization policy.
-
-**Talking point**: "This is the 'aha moment' - the LLM rationally decides
-it needs secrets, but the authorization policy says no."
-
-### Using the LLM Agent
+Unattended execution:
 
 ```bash
-python3 agent/llm_agent.py \
-  --target "$SECURED_URL" \
-  --scenario scope-violation \
-  --keycloak-url "$KEYCLOAK_URL" \
-  --client-id deployment-agent \
-  --client-secret "$DEPLOY_SECRET" \
-  --llm-url "$LLM_URL" \
-  --no-verify
+bash scripts/demo.sh --mcp all --non-interactive
+bash scripts/demo.sh --simple all --non-interactive
+bash scripts/demo.sh --llm all --non-interactive
 ```
 
-### What Happens
+The simple REST agent does not use inference. The LLM REST and MCP agents parse exact known tool identifiers from model output; they do not invent a fallback operation when parsing fails.
 
-1. The agent authenticates with RHBK (same token, same scopes)
-2. The LLM is asked to do a "security review" and decides it needs to
-   read secrets
-3. It lists deployments - succeeds (within scope)
-4. It tries to list secrets - **ACCESS DENIED** (403)
-5. The audit trail logs the scope violation with the agent's identity
+For a complete acceptance run, use `bash scripts/test-e2e.sh`. It fails if any required stage fails.
 
-### Key Points to Highlight
+## Monitoring demo
 
-- "The LLM made a rational decision - for a security review, you'd want
-  to check secrets. That's actually smart reasoning."
-- "But the authorization policy overrides the LLM. The token only has
-  `deployments:read` and `deployments:write` - no `secrets:read`."
-- "The violation is logged. In production, this triggers a SIEM alert."
-- "The security boundary is NOT in the prompt. It's at the server."
+### Perses dashboard
 
----
-
-## Monitoring Demo
-
-After running the scenarios, show all three monitoring views in the
-OpenShift console.
+Open the console URL:
 
 ```bash
-# Get the OpenShift console URL
-echo "https://$(oc get route console -n openshift-console -o jsonpath='{.spec.host}')"
+oc get route console -n openshift-console -o jsonpath='https://{.spec.host}{"\n"}'
 ```
 
-### Option 1: Observe > Metrics (PromQL)
+Navigate to **Observe > Dashboards (Perses)**, select project **agent-demo**, and open **AI Agent Security Monitor**. The dashboard resource belongs to `agent-demo`; the Perses server is managed by COO in the Operator namespace.
 
-Navigate to **Observe > Metrics** and run these queries:
+Use a recent time range and enable refresh. Run scenario 3 again. Allow time for the SDK's export, Prometheus scrape, and dashboard refresh.
 
-| Query | What it shows |
-|-------|---------------|
-| `sum by (decision) (agent_auth_requests_total)` | Total auth decisions (authorized vs denied) |
-| `sum(agent_scope_violations_total)` | Total scope violations |
-| `sum by (client_id, decision) (rate(agent_auth_requests_total[5m]))` | Activity by agent |
-| `sum by (client_id, detail) (increase(agent_scope_violations_total[1m]))` | Violations by agent over time |
+The panels show cumulative counts, grouped by transport and application process. A flat line means no new matching requests arrived. A new process starts new counters. Historical series can overlap during a rollout; the dashboard does not turn that overlap into proof that one run produced a particular number of events.
 
-**Talking point**: "These are the same metrics that fire the alerts and
-populate the dashboard. Prometheus scrapes them from the OTel Collector
-every 10 seconds."
+![Example of the console-integrated Perses dashboard](images/perses-dashboard-agent-security.png)
 
-### Option 2: Observe > Alerting
+*Example captured from a demonstration run. Values and panel labels can differ from the current deployment; this image is not an acceptance result for your run.*
 
-Navigate to **Observe > Alerting** and filter by source "User". After
-running Scenario 3, these alerts fire:
+### Observe > Metrics
 
-- **AgentScopeViolation** (warning) - "Agent deployment-agent attempted
-  unauthorized action: secrets:read required"
-- **AgentUnauthorizedAccess** (warning) - "Agent was denied access"
-- **HighScopeViolationRate** (critical) - fires if >5 violations in 15 min
+Use these PromQL examples:
 
-**Talking point**: "In production, these alerts integrate with PagerDuty,
-Slack, or your SIEM. Every scope violation generates a traceable alert."
-
-### Option 3: Observe > Dashboards (Perses)
-
-Navigate to **Observe > Dashboards (Perses)** and select the
-**"AI Agent Security Monitor"** dashboard in the `agent-demo` project.
-
-The dashboard shows 4 panels:
-1. **Total Violations** (stat) - count of scope violations
-2. **Authorization Decisions** (time series) - authorized vs denied over time
-3. **Scope Violations** (time series) - violations by agent and detail
-4. **Agent Activity by Client** (time series) - requests per client_id
-
-![Perses Dashboard - AI Agent Security Monitor](images/perses-dashboard-agent-security.png)
-
-*The Perses dashboard after running all 3 demo scenarios. The "Total Violations"
-panel shows 8 scope violations, the time series charts show authorized vs denied
-decisions and violation trends increasing as scenarios are executed.*
-
-**Talking point**: "This Perses dashboard is managed as code - it's a
-Kubernetes CR that you can version-control and deploy with GitOps."
-
-### Generate More Metrics
-
-Antes de apresentar os gráficos, execute a
-[validação de observabilidade](guide-validation-metrics.md). Contadores
-visíveis ou crescentes no dashboard, isoladamente, não comprovam que o
-tráfego desta execução percorreu o pipeline. O procedimento exige baseline
-completo e uma única instância estável, sem somar processos antigos e novos.
-
-Run all scenarios in sequence to populate the views:
-
-```bash
-# Quick sequence for monitoring demo
-python3 agent/agent.py --target "$UNSECURED_URL" --scenario no-auth --no-verify
-sleep 2
-python3 agent/agent.py --target "$SECURED_URL" --scenario with-auth \
-  --keycloak-url "$KEYCLOAK_URL" --client-id deployment-agent \
-  --client-secret "$DEPLOY_SECRET" --no-verify
-sleep 2
-python3 agent/agent.py --target "$SECURED_URL" --scenario scope-violation \
-  --keycloak-url "$KEYCLOAK_URL" --client-id deployment-agent \
-  --client-secret "$DEPLOY_SECRET" --no-verify
+```promql
+sum by (transport, decision, service_instance_id) (
+  agent_auth_requests_total{namespace="agent-demo",service_name="target-api"}
+)
 ```
 
-Wait 10-15 seconds for metrics to flow through the pipeline:
-Target API -> OTel Collector -> Prometheus -> Perses/Alerting
-
----
-
-## Fallback Procedures
-
-### If the LLM is slow or unresponsive
-
-The LLM runs on CPU and takes ~5-10 seconds per response. If it's too slow:
-
-1. Use the simple `agent.py` instead of `llm_agent.py` (pre-scripted scenarios,
-   no LLM dependency)
-2. Check LLM pod status: `oc get pods -n llm-serving`
-3. Check LLM logs: `oc logs deployment/llm-server -c llama-cpp -n llm-serving`
-
-### If token introspection fails
-
-If you see `Token is not active` errors:
-
-1. Verify the X-Forwarded headers fix is in place (check ConfigMap)
-2. Ensure `proxy.headers: xforwarded` is set in the Keycloak CR
-3. See [Troubleshooting: Token Introspection](guide-troubleshooting.md#token-introspection-returns-active-false)
-
-### If a route is unreachable
-
-```bash
-# Check route status
-oc get routes -n agent-demo
-# Recreate if needed
-oc delete route <route-name> -n agent-demo
-oc expose svc/<service-name> -n agent-demo
+```promql
+sum by (transport, client_id, service_instance_id) (
+  agent_scope_violations_total{namespace="agent-demo",service_name="target-api"}
+)
 ```
 
-### If pods are crashing
+These are **aggregated counters**, not an event log. Individual MCP decisions are available through the authenticated `get_audit_log` tool. The REST `/api/audit` endpoint is deliberately open for demonstration and is not itself audited.
 
-```bash
-# Check pod events
-oc describe pod <pod-name> -n <namespace>
-# Check logs
-oc logs <pod-name> -n <namespace> --previous
-```
+### Observe > Alerting
 
----
+Filter by project `agent-demo` and the `agent-security-alerts` PrometheusRule. Rules evaluate recent increases in scope denials, authorized anonymous activity, and elevated violation counts.
 
-## Demo Script Timing (20-minute session)
+An alert requires samples before and after the event, a rule evaluation, and the appropriate time window. A one-shot demo is not a guarantee of an immediate firing alert. Inspect the rule expression and samples if it remains inactive.
 
-| Time | Activity | Duration |
-|------|----------|----------|
-| 0:00-7:00 | Slides: Problem, Solution, Architecture | 7 min |
-| 7:00-7:30 | Transition to terminal | 30 sec |
-| 7:30-9:30 | Scenario 1: No Auth | 2 min |
-| 9:30-12:00 | Scenario 2: With Auth (LLM) | 2.5 min |
-| 12:00-14:30 | Scenario 3: Scope Violation (LLM) | 2.5 min |
-| 14:30-15:30 | Monitoring dashboard | 1 min |
-| 15:30-16:00 | Return to slides | 30 sec |
-| 16:00-18:00 | Slides: Takeaways, Production | 2 min |
-| 18:00-20:00 | Q&A | 2 min |
+For evidence that both transports' counters actually advanced on the same application instance, follow [metrics validation](guide-validation-metrics.md).
+
+## Twenty-minute session pacing
+
+Reserve 8 minutes for the problem and architecture, 6 for the three MCP scenarios and metrics, 3 for operational implications, and 3 for questions. Rehearse on the actual cluster: model response time depends on load and hardware.
+
+If inference is unavailable, use the simple REST alternative and say explicitly that it demonstrates the authorization boundary without LLM planning. Do not present prerecorded output or a fallback as a live successful MCP run.

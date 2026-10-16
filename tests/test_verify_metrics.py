@@ -1,8 +1,4 @@
-"""Regressões do contrato de identidade e baseline do verificador.
-
-As respostas do Thanos são controladas; snapshot(), value() e main()
-continuam reais. Nenhum teste acessa o cluster ou espera o scrape real.
-"""
+"""Local contract tests and controlled external-service fixtures."""
 import contextlib
 import importlib.util
 import io
@@ -20,7 +16,7 @@ VIOLATIONS = "agent_scope_violations_total"
 def series(metric, action, count, decision=None, instance="i1"):
     labels = {"__name__": metric, "namespace": "agent-demo",
               "service_name": "target-api", "client_id": "deployment-agent",
-              "action": action}
+              "action": action, "transport": "rest"}
     if instance is not None:
         labels["service_instance_id"] = instance
     if decision is not None:
@@ -47,8 +43,8 @@ class MetricsIdentityContract(unittest.TestCase):
 
         def query(thanos, token, promql):
             nonlocal queries
-            # Duas famílias por snapshot. O seletor emitido pelo código
-            # determina quais séries o substituto devolve.
+
+
             phase = min(queries // 2, len(snapshots) - 1)
             queries += 1
             metric = promql.split("{")[0]
@@ -78,8 +74,8 @@ class MetricsIdentityContract(unittest.TestCase):
         self.assertNotIn("PASS:", output)
 
     def test_partial_baseline_of_second_instance_is_not_growth(self):
-        # Os 50 eventos de i2 estreiam sem baseline; não se sabe quando
-        # ocorreram. A soma com i1 não pode atribuí-los à execução atual.
+
+
         self.assert_rejected([
             complete() + [series(REQUESTS, "GET /api/deployments", 100,
                                  "authorized", "i2")],

@@ -1,8 +1,5 @@
 ---
-# cluster-monitoring-config is a shared, cluster-wide object. Writing a
-# literal data.config.yaml replaces whatever the cluster already had -
-# Prometheus retention, Alertmanager settings, node placement. Read it
-# first and merge, so the lab only adds the one key it needs.
+# Merge user-workload monitoring settings and preserve existing shared observability objects.
 - name: Read the existing cluster monitoring config
   kubernetes.core.k8s_info:
     api_version: v1
@@ -45,7 +42,7 @@
           delete it.'
          if cmo_preexisting else
          'cluster-monitoring-config did not exist; the lab created it and
-          labelled it, so cleanup can remove it.' }}
+          labeled it, so cleanup can remove it.' }}
   when: enable_user_workload_monitoring | bool
 
 - name: Apply monitoring manifest
@@ -53,9 +50,6 @@
     state: present
     src: "{{ playbook_dir }}/../manifests/06-monitoring.yaml"
 
-# UIPlugin and PersesGlobalDatasource are cluster-scoped and shareable.
-# If one already exists it belongs to someone else - leave it alone rather
-# than reconfiguring a cluster-wide object, and say so.
 - name: Look for pre-existing shared observability objects
   kubernetes.core.k8s_info:
     api_version: "{{ item.api }}"

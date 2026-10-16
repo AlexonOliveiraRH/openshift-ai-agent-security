@@ -28,13 +28,13 @@ check() {
 echo -e "\n${BOLD}Summit Connect 2026 - Component Verification${RESET}"
 echo -e "${BOLD}==============================================${RESET}\n"
 
-CLUSTER_DOMAIN=$(oc get ingresses.config cluster -o jsonpath='{.spec.domain}' 2>/dev/null || echo "apps.example.com")
+CLUSTER_DOMAIN="${CLUSTER_DOMAIN:-$(oc get ingresses.config cluster -o jsonpath='{.spec.domain}')}"
+[ -n "$CLUSTER_DOMAIN" ] || { echo "Cannot determine cluster domain" >&2; exit 1; }
 
 echo -e "${BOLD}Namespaces:${RESET}"
 check "keycloak namespace" "oc get ns keycloak"
 check "agent-demo namespace" "oc get ns agent-demo"
 check "llm-serving namespace" "oc get ns llm-serving"
-check "mcp-server namespace" "oc get ns mcp-server"
 
 # A pod in phase Running is not necessarily serving: a failing readiness
 # probe keeps it Running while it is removed from the Service endpoints.
@@ -53,7 +53,6 @@ check "Keycloak pod" "pods_ready keycloak app=keycloak || pods_ready keycloak ap
 check "Target API unsecured" "pods_ready agent-demo app=target-api-unsecured"
 check "Target API secured" "pods_ready agent-demo app=target-api-secured"
 check "LLM server" "pods_ready llm-serving app=llm-server"
-check "MCP server" "pods_ready mcp-server ''"
 check "OTel Collector" "pods_ready agent-demo app.kubernetes.io/name=otel-collector-collector"
 
 echo -e "\n${BOLD}Routes:${RESET}"
@@ -61,7 +60,6 @@ check "Keycloak route" "oc get route -n keycloak -o name | grep -q ."
 check "Target API unsecured route" "oc get route target-api-unsecured -n agent-demo -o name"
 check "Target API secured route" "oc get route target-api-secured -n agent-demo -o name"
 check "LLM server route" "oc get route llm-server -n llm-serving -o name"
-check "MCP server route" "oc get route mcp-server -n mcp-server -o name"
 
 echo -e "\n${BOLD}Endpoints (HTTP):${RESET}"
 check "Keycloak health" "curl -sk https://keycloak-keycloak.${CLUSTER_DOMAIN}/realms/master | grep -q realm"
@@ -69,8 +67,12 @@ check "Target API unsecured health" "curl -sk https://target-api-unsecured-agent
 check "Target API secured health" "curl -sk https://target-api-secured-agent-demo.${CLUSTER_DOMAIN}/health | grep -q healthy"
 check "LLM server health" "curl -sk https://llm-server-llm-serving.${CLUSTER_DOMAIN}/health | grep -q ok"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+check "MCP protected endpoint" "python3 \"$SCRIPT_DIR/verify-mcp.py\" --target https://target-api-secured-agent-demo.${CLUSTER_DOMAIN} --keycloak-url https://keycloak-keycloak.${CLUSTER_DOMAIN} --no-verify"
+check "MCP unprotected endpoint" "python3 \"$SCRIPT_DIR/verify-mcp.py\" --target https://target-api-unsecured-agent-demo.${CLUSTER_DOMAIN} --unsecured --no-verify"
+
 echo -e "\n${BOLD}RHBK Configuration:${RESET}"
-check "Agents realm exists" "curl -sk https://keycloak-keycloak.${CLUSTER_DOMAIN}/realms/agents | grep -q agents"
+check "Configured realm exists" "curl -fsk https://keycloak-keycloak.${CLUSTER_DOMAIN}/realms/${KEYCLOAK_REALM:-agents} | python3 -c 'import json,sys; assert json.load(sys.stdin).get(\"realm\")'"
 
 echo -e "\n${BOLD}Monitoring:${RESET}"
 check "OTel Collector pod" "pods_ready agent-demo app.kubernetes.io/name=otel-collector-collector"
@@ -87,7 +89,7 @@ echo -e "${BOLD}============================================${RESET}"
 
 if [ "$FAIL" -gt 0 ]; then
   echo -e "\n${YELLOW}Some checks failed. Review the failed items above.${RESET}"
-  echo -e "For troubleshooting, see: lab/docs/guide-troubleshooting.md"
+  echo -e "For troubleshooting, see: docs/guide-troubleshooting.md"
   exit 1
 else
   echo -e "\n${GREEN}${BOLD}All resource checks passed.${RESET}"

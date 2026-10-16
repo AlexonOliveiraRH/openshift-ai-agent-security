@@ -1,29 +1,5 @@
 #!/usr/bin/env python3
-"""A Thanos stand-in for the metric-verifier tests.
-
-It holds series for two namespaces and two clients, and it *honours the
-query's label selectors*. An earlier version returned the same constant
-values whatever was asked, which meant the "another namespace moved"
-test passed even with the verifier's filters removed - the test could
-not have caught the regression its name describes.
-
-Usage: python3 tests/_fake_thanos.py <scenario> <seconds-to-live>
-
-Scenarios, each a way a loose check says yes when the answer is no:
-
-  valido              everything the scenario produces advances
-  baseline_parcial    the baseline has only `authorized`; the denial and
-                      the violation appear for the first time afterwards
-  outro_namespace     another namespace's identical series advance while
-                      this lab's stand still
-  outro_cliente       another client's series advance; deployment-agent
-                      does not
-  somente_negacoes    denials move, the authorized read does not
-  sem_instancia       the series carry no service_instance_id
-  reinicio            the exporting instance changes mid-run
-  chegada_tardia      only `authorized` has advanced at the first scrape;
-                      the rest arrive at the second
-"""
+"""Local contract tests and controlled external-service fixtures."""
 
 import http.server
 import json
@@ -43,14 +19,11 @@ SNAPSHOT_QUERIES = 2      # the verifier asks for two distinct metrics
 
 
 class State:
-    """Counts how many snapshots have been served, so a scenario can
-    answer differently before and after the traffic."""
 
     queries = 0
 
     @classmethod
     def phase(cls):
-        """0 = baseline, 1 = first scrape after traffic, 2+ = later."""
         return cls.queries // SNAPSHOT_QUERIES
 
 
@@ -63,6 +36,7 @@ def series(metric, *, ns=LAB_NS, client=LAB_CLIENT, decision=None,
         "client_id": client,
         "action": action,
         "service_instance_id": instance,
+        "transport": "rest",
     }
     if decision is not None:
         labels["decision"] = decision
@@ -70,53 +44,82 @@ def series(metric, *, ns=LAB_NS, client=LAB_CLIENT, decision=None,
 
 
 def dataset(metric, phase):
-    """Every series this scenario has, before selectors are applied."""
     grew = phase >= 1
     later = phase >= 2
     auth, denied, viol = 10, 5, 5
 
-    if MODE == "valido":
+    if MODE == "valid":
         return _standard(metric, auth + grew, denied + grew, viol + grew)
 
-    if MODE == "baseline_parcial":
-        # authorized exists from the start; the other two appear only
-        # after the traffic, so their first value looks like growth.
+    if MODE == "partial_baseline":
+
+
         out = [series(metric, decision="authorized", value=auth + grew)] \
             if metric == "agent_auth_requests_total" else []
         if grew:
             out += _denials(metric, denied, viol)
         return out
 
-    if MODE == "outro_namespace":
-        # the lab's series stand still; an identical set in another
-        # namespace advances
+    if MODE == "other_namespace":
+
+
         out = _standard(metric, auth, denied, viol)
         out += _standard(metric, auth + grew, denied + grew, viol + grew,
-                         ns="outra-equipe")
+                         ns="another-team")
         return out
 
-    if MODE == "outro_cliente":
+    if MODE == "other_client":
         out = _standard(metric, auth, denied, viol)
         out += _standard(metric, auth + grew, denied + grew, viol + grew,
                          client="outro-agente")
         return out
 
-    if MODE == "somente_negacoes":
+    if MODE == "denials_only":
         return _standard(metric, auth, denied + grew, viol + grew)
 
-    if MODE == "sem_instancia":
+    if MODE == "missing_identity":
         return [dict(s, metric={k: v for k, v in s["metric"].items()
                                 if k != "service_instance_id"})
                 for s in _standard(metric, auth + grew, denied + grew,
                                    viol + grew)]
 
-    if MODE == "reinicio":
+    if MODE == "restart":
         instance = "i2" if grew else "i1"
         return _standard(metric, auth + grew, denied + grew, viol + grew,
                          instance=instance)
 
-    if MODE == "chegada_tardia":
-        # at the first scrape only `authorized` has moved
+    if MODE == "partial_instance_baseline":
+
+
+
+
+        out = _standard(metric, auth, denied, viol, instance="i1")
+        if metric == "agent_auth_requests_total":
+            out.append(series(metric, decision="authorized",
+                              action="GET /api/deployments",
+                              instance="i2", value=auth))
+            if grew:
+                out.append(series(metric, decision="denied",
+                                  action="GET /api/secrets",
+                                  instance="i2", value=50))
+        elif grew:
+            out.append(series(metric, action="GET /api/secrets",
+                              instance="i2", value=50))
+        return out
+
+    if MODE == "missing_identity_after":
+
+
+        out = _standard(metric, auth + grew, denied + grew, viol + grew)
+        if grew:
+            out = [dict(x, metric={k: v for k, v in x["metric"].items()
+                                   if not (k == "service_instance_id"
+                                           and x["metric"].get("decision") == "denied")})
+                   for x in out]
+        return out
+
+    if MODE == "delayed_growth":
+
         return _standard(metric, auth + grew,
                          denied + later, viol + later)
 
@@ -146,7 +149,6 @@ def _denials(metric, denied, viol):
 
 
 def apply_selectors(items, selectors):
-    """Filter as a real Prometheus would, on label=value pairs."""
     out = []
     for item in items:
         if all(item["metric"].get(k) == v for k, v in selectors.items()):
@@ -181,6 +183,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 socketserver.TCPServer.allow_reuse_address = True
-SERVER = socketserver.TCPServer(("127.0.0.1", 9411), Handler)
+SERVER = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+print(SERVER.server_address[1], flush=True)
 threading.Thread(target=SERVER.serve_forever, daemon=True).start()
 time.sleep(TTL)

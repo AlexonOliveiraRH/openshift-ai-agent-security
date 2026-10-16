@@ -1,4 +1,8 @@
 ---
+- name: Calculate application rollout checksum
+  ansible.builtin.set_fact:
+    target_api_code_hash: "{{ lookup('file', playbook_dir + '/../target-api/app.py', rstrip=False) | hash('sha256') }}"
+
 - name: Deploy Target API ConfigMap
   kubernetes.core.k8s:
     state: present
@@ -10,6 +14,7 @@
     template: target-api-unsecured.yml.j2
 
 - name: Deploy Target API secured
+  no_log: true
   kubernetes.core.k8s:
     state: present
     template: target-api-secured.yml.j2
@@ -25,6 +30,15 @@
       type: Available
       status: "True"
     wait_timeout: "{{ wait_timeout }}"
+  register: unsecured_deploy
+  until: >-
+    unsecured_deploy.resources | length > 0 and
+    (unsecured_deploy.resources[0].status.observedGeneration | default(0)) == unsecured_deploy.resources[0].metadata.generation and
+    (unsecured_deploy.resources[0].status.updatedReplicas | default(0)) == 1 and
+    (unsecured_deploy.resources[0].status.availableReplicas | default(0)) == 1 and
+    (unsecured_deploy.resources[0].status.replicas | default(0)) == 1
+  retries: 60
+  delay: 5
 
 - name: Wait for secured deployment
   kubernetes.core.k8s_info:
@@ -37,3 +51,12 @@
       type: Available
       status: "True"
     wait_timeout: "{{ wait_timeout }}"
+  register: secured_deploy
+  until: >-
+    secured_deploy.resources | length > 0 and
+    (secured_deploy.resources[0].status.observedGeneration | default(0)) == secured_deploy.resources[0].metadata.generation and
+    (secured_deploy.resources[0].status.updatedReplicas | default(0)) == 1 and
+    (secured_deploy.resources[0].status.availableReplicas | default(0)) == 1 and
+    (secured_deploy.resources[0].status.replicas | default(0)) == 1
+  retries: 60
+  delay: 5

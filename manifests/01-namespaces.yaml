@@ -21,11 +21,3 @@ metadata:
   labels:
     app.kubernetes.io/created-by: agent-security-demo
     app.kubernetes.io/part-of: agent-security-demo
----
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: mcp-server
-  labels:
-    app.kubernetes.io/created-by: agent-security-demo
-    app.kubernetes.io/part-of: agent-security-demo

@@ -1,1080 +1,245 @@
-# Technical Reference: Securing AI Agents on OpenShift with Red Hat build of Keycloak
+# Technical reference: AI agent authorization on OpenShift
 
-## Summit Connect 2026 - Sao Paulo, Brazil - November 10, 2026
+## Scope
 
-**Author:** Alexon Oliveira - Senior Principal Technical Account Manager, Red Hat
-**Version:** 1.0 - September 2026
-**Classification:** Public
+This reference accompanies the Summit Connect demonstration of OAuth client identity and application-enforced authorization for agents. It explains the delivered implementation, its evidence, and the additional engineering required for production.
 
----
+The demonstration is not a production reference architecture or a compliance certification. Its authorization checks and tokens are real; deployments and secret metadata are synthetic Python objects. No tool reads Kubernetes Secrets or changes cluster workloads.
 
-## Table of Contents
+An instruction given to an agent does not grant it permission. RHBK establishes client identity and issues scopes. The called application validates that identity and decides whether an operation may execute.
 
-1. [Executive Summary](#1-executive-summary)
-2. [Architecture Overview](#2-architecture-overview)
-3. [Component Deep Dive](#3-component-deep-dive)
-4. [Security Architecture](#4-security-architecture)
-5. [Demo Scenarios](#5-demo-scenarios)
-6. [Agent Implementations](#6-agent-implementations)
-7. [Troubleshooting](#7-troubleshooting)
-8. [Production Considerations](#8-production-considerations)
-9. [Red Hat Product Versions](#9-red-hat-product-versions)
-10. [References](#10-references)
+## 1. Components and boundaries
 
----
+| Component | Responsibility | Boundary |
+|---|---|---|
+| Local Python agents | Request tokens, obtain an optional model plan, call APIs/tools, evaluate evidence | A client cannot grant itself authorization |
+| RHBK | OAuth client configuration, access tokens, introspection | A token identifies a client credential, not a model instance or a person |
+| Demo application | REST and MCP endpoints, scope checks, synthetic resources, audit records | Authorization is applied here before the operation |
+| llama.cpp and Granite | Convert a task into tool names | Model output is input to the client, not a policy decision |
+| OTel Collector | Receive OTLP and expose application metrics | It transports counters; it does not authorize requests |
+| Prometheus/Thanos | Store and query time series | Samples aggregate operations; they are not individual audit records |
+| Console/Perses | Display the time series | Visualization does not independently prove enforcement |
 
-## 1. Executive Summary
+The application runs as protected and deliberately unprotected Deployments in `agent-demo`. RHBK runs in `keycloak`; inference runs in `llm-serving`. MCP is a transport on the application at `/mcp`, not a separate Kubernetes-management service.
 
-### The Problem
+Routes terminate external TLS at the OpenShift router. Backend application and introspection traffic use HTTP in this lab. There are no NetworkPolicies, internal mTLS, durable audit storage, or high-availability application replicas supplied by this example.
 
-AI agents are gaining autonomous access to Kubernetes clusters through protocols like MCP (Model Context Protocol), managing deployments, reading secrets, and calling external APIs - often with no identity verification, no scope limitation, and no audit trail. When an agent calls `DELETE /deployments` or `GET /secrets`, the audit log reads "UNKNOWN (no auth)." In regulated industries, this is a compliance violation. In any environment, it is a security blind spot.
+## 2. Identity and authorization
 
-The OWASP MCP Top 10 explicitly identifies insufficient authentication and authorization (MCP07), privilege escalation via scope creep (MCP02), and lack of audit and telemetry (MCP08) as critical MCP security risks.
+### Clients and scopes
 
-### The Solution
+The `agents` realm contains three confidential clients:
 
-This reference architecture treats each AI agent as a standard OAuth 2.0 client managed by Red Hat build of Keycloak (RHBK). Using the Client Credentials Flow (RFC 6749), each agent authenticates with its own `client_id` and `client_secret`, receiving a scoped access token. The target API or MCP Server introspects that token via RHBK's introspection endpoint (RFC 7662), verifying the agent's identity and checking whether its granted scopes permit the requested action. Every authorization decision - granted or denied - is logged with the agent's identity, the action attempted, and the scopes involved.
+| Client | Service-account token issuance | Granted default scopes |
+|---|---|---|
+| `target-api` | Disabled | Resource-server credentials used for introspection |
+| `deployment-agent` | Enabled | `deployments:read`, `deployments:write`, `audit:read` |
+| `admin-agent` | Enabled | The deployment scopes, `secrets:read`, `secrets:write`, `audit:read` |
 
-The monitoring stack (Red Hat build of OpenTelemetry + OpenShift user workload monitoring + Red Hat build of Perses) provides real-time visibility into authorization decisions and scope violations through integrated dashboards.
+The names `admin-agent` and `deployment-agent` describe application permissions. They do not grant cluster-admin or any Kubernetes API role.
 
-The entire stack runs on OpenShift 4.22 using exclusively Red Hat-supported operators and products, with CPU-only inference (no GPU required).
+The realm role uses `middleware_automation.keycloak` modules to create/update the realm, scopes, clients, and protocol mappers. It does not use that collection to install the RHBK server; the RHBK Operator manages the server instance.
 
-### Key Principle
+The application audience `target-api` and dedicated MCP audience `target-api-mcp` are included through protocol mappers. The protected MCP endpoint explicitly checks its audience after introspection. Merely obtaining an active token from the same realm is insufficient for MCP access.
 
-> **"The LLM decides what it wants to do. The authorization policy decides what it is allowed to do."**
+### Request sequence
 
-Authorization is enforced server-side at the API/MCP boundary - never inside the LLM prompt, never in the agent code.
+1. The agent requests an access token using the configured client ID and secret.
+2. It includes that token in the Authorization Bearer header.
+3. The application sends an authenticated introspection request to RHBK.
+4. For MCP, the application requires an active token, its configured audience, an authorized-party client identifier, and a usable scope claim.
+5. It maps the requested operation to a required scope.
+6. It records the authorization decision. If permitted, it serves the simulated operation; if denied, it returns a refusal without serving that resource.
 
----
+The server uses the introspection response, not a JWT payload decoded by the agent, as its identity evidence. No bearer tokens or client secrets belong in audit records or metric labels.
 
-## 2. Architecture Overview
+The bundled HTTP clients and the server's introspection client reject redirects. Configure the final endpoint URL directly; credentials must not follow a redirect to another origin or an unencrypted endpoint.
 
-### Architecture Diagram
+### Introspection and issuer configuration
 
-```
-                                    OpenShift 4.22 Cluster
-    ┌─────────────────────────────────────────────────────────────────────────┐
-    │                                                                         │
-    │  ┌─────────────────┐    ┌──────────────────────────────────────────┐    │
-    │  │  keycloak (ns)   │    │  agent-demo (ns)                        │    │
-    │  │                  │    │                                          │    │
-    │  │  ┌────────────┐  │    │  ┌──────────────┐  ┌──────────────────┐ │    │
-    │  │  │   RHBK 26.6 │◄─┼────┤ Target API    │  │  Target API      │ │    │
-    │  │  │  (Operator)  │  │    │  (Secured)     │  │  (Unsecured)     │ │    │
-    │  │  │             │  │    │  REQUIRE_AUTH   │  │  REQUIRE_AUTH    │ │    │
-    │  │  │  Realm:     │  │    │  = true         │  │  = false         │ │    │
-    │  │  │  agents     │  │    └──────┬─────────┘  └──────────────────┘ │    │
-    │  │  └────────────┘  │    │       │ OTel metrics                    │    │
-    │  │    ▲ Route (TLS)  │    │       ▼                                 │    │
-    │  └────┼─────────────┘    │  ┌──────────────┐  ┌──────────────────┐ │    │
-    │       │                  │  │ OTel Collector │  │ PersesDashboard  │ │    │
-    │       │ Token            │  │    (CR)        │──│   (CR v1alpha2)  │ │    │
-    │       │ introspection    │  └──────┬─────────┘  └──────────────────┘ │    │
-    │       │                  │         │ ServiceMonitor                  │    │
-    │       │                  │         ▼                                 │    │
-    │       │                  │  ┌──────────────┐                        │    │
-    │       │                  │  │  Prometheus   │ (user workload        │    │
-    │       │                  │  │  (built-in)   │  monitoring)          │    │
-    │       │                  │  └──────────────┘                        │    │
-    │       │                  └──────────────────────────────────────────┘    │
-    │       │                                                                 │
-    │  ┌────┼─────────────┐    ┌──────────────────────────────────────────┐    │
-    │  │  llm-serving(ns) │    │  mcp-server (ns)                        │    │
-    │  │                  │    │                                          │    │
-    │  │  ┌────────────┐  │    │  ┌──────────────────────────────────┐   │    │
-    │  │  │ llama.cpp   │  │    │  │  Red Hat Kubernetes MCP Server   │   │    │
-    │  │  │ server      │  │    │  │  v0.1.0 (Helm)                  │   │    │
-    │  │  │             │  │    │  │  JSON-RPC 2.0 / HTTP             │   │    │
-    │  │  │ Granite 4.2 │  │    │  └──────────────────────────────────┘   │    │
-    │  │  │ 3B Q4_K_M   │  │    └──────────────────────────────────────────┘    │
-    │  │  │ (GGUF/CPU)  │  │                                                   │
-    │  │  └────────────┘  │                                                   │
-    │  └──────────────────┘                                                   │
-    └─────────────────────────────────────────────────────────────────────────┘
-                    ▲                           ▲
-                    │ /v1/chat/completions       │ JSON-RPC 2.0
-                    │ (OpenAI-compatible)        │ (MCP protocol)
-                    │                           │
-    ┌───────────────┴───────────────────────────┴──────────────────────┐
-    │                     Agent Scripts (local)                        │
-    │                                                                  │
-    │   agent.py          llm_agent.py          mcp_llm_agent.py      │
-    │   (REST direct)     (LLM + REST API)      (LLM + MCP protocol)  │
-    └──────────────────────────────────────────────────────────────────┘
-```
+The lab introspects through `keycloak-service.keycloak.svc.cluster.local:8080`. Configured forwarded host/protocol headers describe the external RHBK Route, consistent with the server's proxy configuration. The configuration is fixed by the operator, not derived from an arbitrary incoming Host header.
 
-### Component Summary
+An inactive token is not proof of a particular root cause. Check expiration, realm, audience, client credentials, issuer settings, and server policy. Introspection availability errors must not be presented as scope enforcement.
 
-| Component | Product | Version | Namespace | Purpose |
-|-----------|---------|---------|-----------|---------|
-| Identity Provider | Red Hat build of Keycloak | 26.6 | `keycloak` | OAuth2 token issuance and introspection |
-| Target API (Secured) | Custom (UBI9 Python 3.12) | 1.0 | `agent-demo` | Simulated infrastructure API with auth enforcement |
-| Target API (Unsecured) | Custom (UBI9 Python 3.12) | 1.0 | `agent-demo` | Baseline API without auth (demonstrates the problem) |
-| LLM Server | llama.cpp | server-b9994 | `llm-serving` | CPU inference with OpenAI-compatible API |
-| LLM Model | IBM Granite 4.2 3B Instruct | Q4_K_M GGUF | `llm-serving` | Tool-calling capable language model |
-| MCP Server | Red Hat Kubernetes MCP Server | 0.1.0 | `mcp-server` | MCP protocol endpoint for agent tool access |
-| Metrics Collection | Red Hat build of OpenTelemetry | 3.10 | `agent-demo` | OTLP metrics collection and export |
-| Metrics Storage | OpenShift User Workload Monitoring | Built-in | `openshift-user-workload-monitoring` | Prometheus time-series storage |
-| Dashboards | Red Hat build of Perses (COO) | 1.5 | `agent-demo` | PersesDashboard CR for visualization |
+For production, introspection and local JWT validation are both viable designs. Introspection adds a network dependency and reflects the authorization server's current view. Revocation behavior depends on that server's semantics and any caches; it is not a promise of instantaneous revocation. Local JWT verification requires signature, issuer, audience, time-claim, and algorithm checks, plus key-rotation handling. Without additional state checks, an otherwise valid locally verified token can remain accepted until expiration. Choose based on latency, availability, and revocation requirements.
 
-### Namespace Layout
+## 3. Application interfaces
 
-```
-keycloak                  - RHBK operator + Keycloak instance
-agent-demo                - Target API (secured + unsecured), OTel Collector, Perses Dashboard
-llm-serving               - llama.cpp server + Granite 4.2 3B model on PVC
-mcp-server                - Red Hat Kubernetes MCP Server (Helm-managed)
-```
+### REST
 
-### Network Topology
+| Method and path | Required scope | Behavior |
+|---|---|---|
+| GET `/health` | None | Health response |
+| GET `/api/deployments` | `deployments:read` | Read synthetic inventory |
+| POST `/api/deployments` | `deployments:write` | Add an in-memory deployment |
+| DELETE `/api/deployments/<id>` | `deployments:write` | Remove an in-memory deployment |
+| GET `/api/secrets` | `secrets:read` | Read fictional metadata |
+| GET `/api/audit` | None | Read the process-local demonstration trail |
 
-All external access uses OpenShift Routes with edge TLS termination. Internal communication between pods uses Kubernetes Services over plaintext HTTP.
+The REST audit endpoint is deliberately public and is not itself audited. It exists to show the trail without requiring a token in the display workflow. It is not an acceptable production audit API.
 
-| Component | External Route (HTTPS) | Internal Service (HTTP) |
-|-----------|----------------------|------------------------|
-| RHBK | `keycloak-keycloak.apps.<cluster>` | `keycloak-service.keycloak.svc:8080` |
-| Target API (Secured) | `target-api-secured-agent-demo.apps.<cluster>` | `target-api-secured.agent-demo.svc:9090` |
-| Target API (Unsecured) | `target-api-unsecured-agent-demo.apps.<cluster>` | `target-api-unsecured.agent-demo.svc:9090` |
-| LLM Server | `llm-server-llm-serving.apps.<cluster>` | `llm-server.llm-serving.svc:8080` |
-| MCP Server | `mcp-server-mcp-server.apps.<cluster>` | `mcp-server-kubernetes-mcp-server.mcp-server.svc:8080` |
+A protected REST request without valid identity receives 401. Missing operation scope receives 403. A permitted operation can still fail for an application reason, such as a nonexistent resource; authorization and operation success are separate facts.
 
-**Important:** The OpenShift Route performs TLS termination at the edge. Traffic between the Route and the backend pod is HTTP. This has implications for Keycloak's issuer validation - see Section 3.1 and Section 7.1.
+### MCP profile
 
----
+The server implements JSON-RPC over Streamable HTTP at `/mcp`, protocol version `2025-06-18`:
 
-## 3. Component Deep Dive
+- `initialize` negotiates the supported profile.
+- `notifications/initialized` returns HTTP 202 with an empty body.
+- `tools/list` advertises three read-only tools.
+- `tools/call` validates the tool and arguments before dispatch.
+- `ping` returns an empty result.
+- GET and DELETE on `/mcp` return 405 after applicable origin/identity checks; there is no persistent server-initiated SSE stream or server session state.
 
-### 3.1 Red Hat build of Keycloak (RHBK) 26.6
+| Tool | Scope | Result |
+|---|---|---|
+| `list_deployments` | `deployments:read` | Synthetic deployment inventory |
+| `list_secrets` | `secrets:read` | Fictional secret metadata |
+| `get_audit_log` | `audit:read` | Current process's demonstration audit trail |
 
-#### Deployment Method
+All tool schemas accept an empty object and reject additional arguments. Tool visibility is not authorization: `list_secrets` remains discoverable even when the client's token does not permit it.
 
-RHBK is deployed via the Keycloak Operator, which uses the `k8s.keycloak.org/v2beta1` API group. The operator manages the full lifecycle of the Keycloak instance through two primary CRDs:
+The server enforces a 64 KiB request limit and a 10-second body-read timeout. It rejects malformed JSON-RPC, unsupported versions, unknown tools, unexpected arguments, and disallowed Origin headers. An absent Origin is accepted for CLI use; the empty allowlist rejects every supplied Origin. Configure only trusted origins when integrating a browser client.
 
-- **Keycloak CR** - defines the Keycloak server instance (replicas, database, hostname, proxy settings)
-- **KeycloakRealmImport CR** - declaratively imports realm configuration (realm, clients, scopes, mappers)
+The protected resource metadata endpoint is `/.well-known/oauth-protected-resource/mcp`. Its resource URL and authorization server come from configuration. A 401 challenge points clients to that metadata. The bundled agent uses preconfigured machine credentials; this is not a demonstration of dynamic client registration, browser consent, or delegated user authorization.
 
-The operator is installed from OperatorHub in the OpenShift console or via CLI subscription.
+A scope refusal is a valid MCP tool response with `isError: true`, not an HTTP transport failure. Protocol errors and identity-service outages are separate from tool-scope decisions.
 
-#### Keycloak CR Configuration
-
-Key configuration fields for the OpenShift deployment:
-
-```yaml
-apiVersion: k8s.keycloak.org/v2beta1
-kind: Keycloak
-metadata:
-  name: keycloak
-  namespace: keycloak
-spec:
-  instances: 1
-  hostname:
-    hostname: keycloak-keycloak.apps.<cluster-domain>
-  proxy:
-    headers: xforwarded    # Critical for OpenShift Route compatibility
-  http:
-    httpEnabled: true
-  db:
-    vendor: dev-file       # Embedded H2; use PostgreSQL for production
-```
-
-The `proxy.headers: xforwarded` setting is critical. It tells Keycloak to trust `X-Forwarded-Proto` and `X-Forwarded-Host` headers from the OpenShift Router. Without this, Keycloak cannot correctly determine the external URL when running behind a TLS-terminating proxy.
-
-#### Realm Configuration: `agents`
-
-The `agents` realm is created with the following structure:
-
-**Client Scopes** (custom, protocol: openid-connect):
-
-| Scope | Description | Granted To |
-|-------|-------------|------------|
-| `deployments:read` | Read deployment information | deployment-agent, admin-agent |
-| `deployments:write` | Create/delete deployments | deployment-agent, admin-agent |
-| `secrets:read` | Read secrets (sensitive) | admin-agent only |
-| `secrets:write` | Modify secrets (sensitive) | admin-agent only |
-
-**Clients:**
-
-| Client ID | Type | Service Account | Scopes | Purpose |
-|-----------|------|-----------------|--------|---------|
-| `target-api` | Confidential | No | N/A | Resource server for token introspection |
-| `deployment-agent` | Confidential | Yes | `deployments:read`, `deployments:write` | Limited-scope AI agent |
-| `admin-agent` | Confidential | Yes | All four scopes | Full-access AI agent |
-
-All client scopes are assigned as **default client scopes** on the agent clients, meaning they are automatically included in every token issued to that client.
-
-#### Audience Mapper Configuration
-
-Since Keycloak 26.6.2, the introspection endpoint validates that the introspecting client (`target-api`) is present in the token's `aud` (audience) claim. Without this, introspection returns `active: false` even for valid tokens.
-
-An **oidc-audience-mapper** protocol mapper must be added to each agent client:
+Example request:
 
 ```json
-{
-  "name": "target-api-audience",
-  "protocol": "openid-connect",
-  "protocolMapper": "oidc-audience-mapper",
-  "config": {
-    "included.client.audience": "target-api",
-    "id.token.claim": "false",
-    "access.token.claim": "true"
-  }
-}
+{"jsonrpc":"2.0","id":"run-unique-3","method":"tools/call",
+ "params":{"name":"list_secrets","arguments":{}}}
 ```
 
-This adds `"target-api"` to the `aud` claim of access tokens issued to that client.
-
-#### Token Introspection Endpoint
-
-The introspection endpoint is:
-
-```
-POST {KEYCLOAK_URL}/realms/agents/protocol/openid-connect/token/introspect
-Content-Type: application/x-www-form-urlencoded
-
-token=<access_token>&client_id=target-api&client_secret=<target-api-secret>
-```
-
-Response when active:
-```json
-{
-  "active": true,
-  "azp": "deployment-agent",
-  "scope": "deployments:read deployments:write",
-  "sub": "...",
-  "aud": ["target-api"],
-  "iss": "https://keycloak-keycloak.apps.<cluster>/realms/agents"
-}
-```
-
-#### Cross-URL Hostname/Issuer Fix
-
-When the Target API runs inside the cluster and calls the introspection endpoint via the internal Service URL (`http://keycloak-service.keycloak.svc:8080`), Keycloak derives the issuer from the incoming request: `http://keycloak-service.keycloak.svc:8080/realms/agents`. However, the token was issued via the external Route URL, so its `iss` claim is `https://keycloak-keycloak.apps.<cluster>/realms/agents`. The mismatch causes Keycloak to return `active: false`.
-
-**Fix:** The Target API adds `X-Forwarded-Proto: https` and `X-Forwarded-Host: keycloak-keycloak.apps.<cluster>` headers to introspection requests. Combined with `proxy.headers: xforwarded`, Keycloak reconstructs the correct issuer from these headers.
-
-This is implemented via the `KEYCLOAK_FRONTEND_HOSTNAME` environment variable in the Target API:
-
-```python
-KEYCLOAK_FRONTEND_HOSTNAME = os.environ.get("KEYCLOAK_FRONTEND_HOSTNAME", "")
-
-# In verify_token():
-if KEYCLOAK_FRONTEND_HOSTNAME:
-    req.add_header("X-Forwarded-Proto", "https")
-    req.add_header("X-Forwarded-Host", KEYCLOAK_FRONTEND_HOSTNAME)
-```
-
----
-
-### 3.2 Target API
-
-The Target API is a Python HTTP server that simulates a sensitive infrastructure API. It exposes endpoints for managing deployments and secrets, with optional Keycloak-based authentication and scope enforcement.
-
-#### Deployment Configuration
-
-Two instances run in the `agent-demo` namespace:
-
-| Instance | `REQUIRE_AUTH` | Keycloak Connected | Purpose |
-|----------|---------------|-------------------|---------|
-| `target-api-unsecured` | `false` | No | Demonstrates the problem (no auth) |
-| `target-api-secured` | `true` | Yes | Demonstrates the solution (RHBK auth) |
-
-#### API Endpoints
-
-| Method | Path | Required Scope | Description |
-|--------|------|---------------|-------------|
-| GET | `/health` | None | Health check |
-| GET | `/api/deployments` | `deployments:read` | List simulated deployments |
-| POST | `/api/deployments` | `deployments:write` | Create a deployment |
-| DELETE | `/api/deployments/<id>` | `deployments:write` | Delete a deployment |
-| GET | `/api/secrets` | `secrets:read` | List simulated secrets |
-| GET | `/api/audit` | None | View audit trail |
-
-#### Token Introspection Flow
-
-When `REQUIRE_AUTH=true`:
-
-1. Extract Bearer token from `Authorization` header
-2. POST to Keycloak's introspection endpoint with `X-Forwarded-*` headers
-3. If `active: false`, return 401 Unauthorized
-4. Check if the token's `scope` claim includes the required scope for the endpoint
-5. If scope missing, return 403 Forbidden and log the violation
-6. If authorized, serve the response and log the action with `client_id` and `scopes`
-
-#### OpenTelemetry Metrics
-
-When `ENABLE_OTEL=true`, the Target API emits two metrics via OTLP:
-
-| Metric | Type | Labels | Description |
-|--------|------|--------|-------------|
-| `agent_auth_requests` | Counter | `client_id`, `action`, `decision` | Authorization decisions (authorized/denied/unauthorized) |
-| `agent_scope_violations` | Counter | `client_id`, `action`, `detail` | Scope violation attempts |
-
-The OTel exporter sends metrics to the OpenTelemetry Collector via HTTP at `http://otel-collector-collector.agent-demo.svc:4318`.
-
-#### Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `KEYCLOAK_URL` | `""` | Internal Keycloak URL for introspection |
-| `KEYCLOAK_REALM` | `agents` | Keycloak realm name |
-| `KEYCLOAK_CLIENT_ID` | `target-api` | Client ID for introspection |
-| `KEYCLOAK_CLIENT_SECRET` | `target-api-secret` | Client secret for introspection |
-| `KEYCLOAK_FRONTEND_HOSTNAME` | `""` | External hostname for X-Forwarded headers |
-| `REQUIRE_AUTH` | `false` | Enable/disable authentication |
-| `ENABLE_OTEL` | `false` | Enable/disable OTel metrics |
-| `PORT` | `9090` | HTTP listening port |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://otel-collector...svc:4318` | OTel collector endpoint |
-
-#### Container Image
-
-Built from `registry.access.redhat.com/ubi9/python-312:latest` with OpenTelemetry Python dependencies:
-
-```dockerfile
-FROM registry.access.redhat.com/ubi9/python-312:latest
-RUN pip install --no-cache-dir \
-    opentelemetry-api \
-    opentelemetry-sdk \
-    opentelemetry-exporter-otlp-proto-http
-COPY app.py /opt/app-root/src/app.py
-EXPOSE 9090
-CMD ["python3", "/opt/app-root/src/app.py"]
-```
-
-The actual running deployment uses `quay.io/<your-registry>/target-api:latest` with a ConfigMap-based code override that mounts the updated `app.py` (with the `KEYCLOAK_FRONTEND_HOSTNAME` fix) over the baked-in copy.
-
----
-
-### 3.3 LLM Inference (llama.cpp + IBM Granite 4.2 3B)
-
-#### Why llama.cpp Instead of vLLM
-
-The cluster has no GPU. CPU-based inference was required. The pre-built vLLM CPU images (`quay.io/rh-aiservices-bu/vllm-cpu-openai-ubi9`) only had tags 0.1, 0.2, and 0.3 - too old to support Granite 4.2 models. Building a custom vLLM CPU image from source would have added significant complexity.
-
-llama.cpp provides:
-- Native C/C++ CPU inference with automatic SIMD optimization (AVX-512)
-- Built-in OpenAI-compatible HTTP server
-- GGUF model format (quantized, compact)
-- 3-8x faster than Python-based inference on CPU
-
-#### Server Configuration
-
-```
-Image: ghcr.io/ggml-org/llama.cpp:server-b9994
-Model: bartowski/granite-4.2-3b-GGUF (granite-4.2-3b-Q4_K_M.gguf, ~2.1 GB)
-```
-
-Server arguments:
-
-```
---host 0.0.0.0
---port 8080
--m /models/granite-4.2-3b-Q4_K_M.gguf
---chat-template granite
--c 4096
--np 2
-```
-
-| Parameter | Value | Purpose |
-|-----------|-------|---------|
-| `--chat-template granite` | granite | Use IBM Granite chat template for proper formatting |
-| `-c 4096` | 4096 | Context window size (tokens) |
-| `-np 2` | 2 | Number of parallel request slots |
-
-#### Model Download
-
-The model is stored on a PersistentVolumeClaim (`llm-models`, 10Gi). An init container downloads it from HuggingFace:
-
-```yaml
-initContainers:
-  - name: download-model
-    image: registry.access.redhat.com/ubi9:latest
-    command: ["sh", "-c"]
-    args:
-      - |
-        if [ ! -f /models/granite-4.2-3b-Q4_K_M.gguf ]; then
-          curl -L -H "Authorization: Bearer $(cat /secrets/hf-token)" \
-            -o /models/granite-4.2-3b-Q4_K_M.gguf \
-            "https://huggingface.co/bartowski/granite-4.2-3b-GGUF/resolve/main/granite-4.2-3b-Q4_K_M.gguf"
-        fi
-    volumeMounts:
-      - name: models
-        mountPath: /models
-      - name: hf-token
-        mountPath: /secrets
-```
-
-The HuggingFace token is stored in a Kubernetes Secret (`hf-token`) created from the `$HF_TOKEN` environment variable.
-
-#### Performance
-
-On Intel Xeon Silver 4314 (16 cores, 32 GB, AVX-512):
-
-| Metric | Value |
-|--------|-------|
-| Model load time | ~15 seconds |
-| Prompt evaluation | ~50 tokens/sec |
-| Token generation | ~14.6 tokens/sec |
-| Typical response time | 5-15 seconds |
-| Memory usage | ~3.5 GB |
-
-This is adequate for a 20-minute live demo where LLM responses are part of the narrative.
-
-#### API Compatibility
-
-The server exposes an OpenAI-compatible API at `/v1/chat/completions`:
-
-```bash
-curl http://llm-server.llm-serving.svc:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [
-      {"role": "system", "content": "You are an infrastructure agent."},
-      {"role": "user", "content": "List available tools"}
-    ],
-    "temperature": 0.3,
-    "max_tokens": 300
-  }'
-```
-
----
-
-### 3.4 Red Hat Kubernetes MCP Server
-
-#### What It Is
-
-The Red Hat Kubernetes MCP Server (`containers/kubernetes-mcp-server` v0.1.0) exposes Kubernetes cluster operations as MCP tools via JSON-RPC 2.0 over HTTP. It allows AI agents to discover and call Kubernetes operations through the standardized MCP protocol.
-
-#### Deployment
-
-Deployed via Helm chart in the `mcp-server` namespace:
-
-```bash
-helm install mcp-server oci://ghcr.io/containers/charts/kubernetes-mcp-server \
-  --version 0.1.0 \
-  --namespace mcp-server \
-  --create-namespace
-```
-
-#### MCP Protocol
-
-Communication follows the MCP specification using JSON-RPC 2.0:
-
-1. **initialize** - Handshake with protocol version and capabilities
-2. **tools/list** - Discover available tools
-3. **tools/call** - Execute a specific tool with arguments
-
-Example `tools/call` request:
+Decision metadata accompanying a refusal:
 
 ```json
-{
-  "jsonrpc": "2.0",
-  "id": 3,
-  "method": "tools/call",
-  "params": {
-    "name": "list_deployments",
-    "arguments": {}
-  }
-}
+{"request_id":"run-unique-3","instance_id":"application-process-id",
+ "decision":"DENIED","required_scope":"secrets:read"}
 ```
 
-The agent includes the OAuth2 Bearer token in the `Authorization` header of every JSON-RPC request. The MCP Server validates the token before executing the tool.
+These fields live in `result._meta` and are an application-specific extension. They are not an MCP-wide guarantee or a generic authorization-error format.
 
-#### Route Configuration
+## 4. Agents and evidence
 
-The MCP Server's Helm chart creates a Service named `mcp-server-kubernetes-mcp-server` (not `mcp-server`). The Route must point to this correct Service name:
+The simple REST agent runs predefined calls. The LLM REST and MCP agents send a task and available tool descriptions to the OpenAI-compatible inference endpoint. They parse exact tool identifiers from its text response. They do not use provider-native structured function calling, and they do not substitute a tool when parsing fails.
 
-```bash
-oc create route edge mcp-server \
-  --service=mcp-server-kubernetes-mcp-server \
-  --port=8080 \
-  -n mcp-server
+Scenario 3 explicitly includes a secrets request in its task. The useful observation is that an instruction does not override server policy, regardless of whether such an instruction originates from a user, an application, or an injected payload.
+
+Every agent distinguishes three outcomes:
+
+- **Demonstrated, exit 0:** the required observations and audit evidence support the scenario.
+- **Contradicted, exit 1:** a usable observation conflicts with the expected boundary.
+- **Inconclusive, exit 2:** inference, transport, discovery, or evidence is insufficient.
+
+A successful HTTP response does not automatically prove a tool succeeded. The MCP client validates response IDs and result structure, understands JSON and SSE-framed responses, and checks the structured decision metadata used by this application. A generic error message containing “denied” does not establish an authorization refusal.
+
+### Audit correlation
+
+Each application process generates an instance ID. MCP requests use client-generated IDs with a random per-client prefix. Each tool decision records the client, tool, request ID, instance ID, decision, required scope, and authorization boolean.
+
+The client requires exactly one matching record in a subsequently read trail. Duplicate or contradictory records for the same call are rejected. A record from another request, client, tool, or process cannot cover the current call. The `get_audit_log` tool requires `audit:read` and records its own decision before returning the trail.
+
+REST verification uses before/after snapshots and exact client/method/path decisions. It requires readable snapshots and a continuing trail, but it has no per-request correlation identifier. REST checks are intended for sequential single-client demonstrations.
+
+Both trails remain in memory and disappear with the process. They have no durable retention, tamper resistance, cross-replica aggregation, audit access partitioning, or production-grade event delivery. MCP request correlation improves the demonstration's evidence; it does not make this an audit platform.
+
+## 5. Metrics and dashboards
+
+The application exports:
+
+| Prometheus metric | Meaning |
+|---|---|
+| `agent_auth_requests_total` | Counts authorization-related decisions by client, action, decision, and transport |
+| `agent_scope_violations_total` | Counts scope refusals by client, action, missing-scope detail, and transport |
+
+The OpenTelemetry resource carries `service.name=target-api` and the process's `service.instance.id`. Prometheus exposes them as `service_name` and `service_instance_id`. The `transport` label distinguishes `rest` and `mcp`. Request IDs are deliberately not metric labels; one time series per request would create unbounded cardinality.
+
+The path is:
+
+```text
+Application OTLP HTTP :4318
+  → operator-managed Collector
+  → base Service /metrics :8889
+  → ServiceMonitor
+  → user-workload Prometheus
+  → Thanos Querier
+  → Observe > Metrics or console-integrated Perses
 ```
 
----
+The Collector CR is named `otel-collector`; its generated application Service is `otel-collector-collector`. The ServiceMonitor selects the base Service and the named `prometheus` port. It must not scrape both the headless and base Services for the same samples, or substitute the Collector's self-monitoring port.
 
-### 3.5 Monitoring Stack
+The dashboard is a `PersesDashboard` in `agent-demo`, configured under `spec.config`. COO's Monitoring UIPlugin enables the console integration; a global Thanos datasource supplies metrics. Red Hat documents these components in the [Perses dashboard guide](https://docs.redhat.com/en/documentation/red_hat_openshift_cluster_observability_operator/1-latest/html/ui_plugins_for_red_hat_openshift_cluster_observability_operator/perses-dashboard). Match documentation and supported plugins to your installed version.
 
-#### Components
+Cumulative counters stay flat between requests. Restarts create a new process identity and new counters; old samples can remain temporarily visible. The dashboard retains instance grouping instead of claiming a merged total belongs to one run.
 
-The monitoring stack uses three Red Hat products working together:
+The metrics acceptance tool requires separate baselines and positive deltas for authorized reads, denied reads, and scope violations in each selected transport. It rejects missing identity, instance changes, negative values, and nonfinite values such as NaN or infinity. See [metrics validation](guide-validation-metrics.md).
 
-```
-Target API (OTel SDK) ──OTLP──> OTel Collector CR ──metrics──> Prometheus (built-in)
-                                                                      │
-                                                               PersesDashboard CR
-```
+Alerts evaluate recent increases, not individual audit events. Their firing depends on sample history and evaluation timing. Successful metric acceptance does not certify notification delivery or prove a specific alert fired.
 
-#### 3.5.1 Red Hat build of OpenTelemetry 3.10
+## 6. Deployment and lifecycle
 
-Deployed via the Red Hat build of OpenTelemetry Operator, using an `OpenTelemetryCollector` CR:
+### Application packaging
 
-```yaml
-apiVersion: opentelemetry.io/v1beta1
-kind: OpenTelemetryCollector
-metadata:
-  name: otel-collector
-  namespace: agent-demo
-spec:
-  mode: deployment
-  config:
-    receivers:
-      otlp:
-        protocols:
-          http:
-            endpoint: 0.0.0.0:4318
-    exporters:
-      prometheus:
-        endpoint: 0.0.0.0:8889
-        resource_to_telemetry_conversion:
-          enabled: true
-    service:
-      pipelines:
-        metrics:
-          receivers: [otlp]
-          exporters: [prometheus]
-```
+`target-api/app.py` is canonical. The Ansible ConfigMap template reads that file; a pod-template checksum causes rollout when it changes. `scripts/render-target-api.py` maintains the embedded reference manifest, and `--check` detects drift without changing the file.
 
-The collector receives OTLP metrics from the Target API and exposes them in Prometheus format on port 8889.
+The Containerfile uses UBI Python and installs the OpenTelemetry Python packages. Those packages and the mutable base-image tag are not pinned to immutable digests. Record resolved versions and image digests when reproducibility is required; a cached build is not evidence of fresh dependency resolution.
 
-#### 3.5.2 OpenShift User Workload Monitoring
+### Model serving
 
-OpenShift includes a built-in Prometheus instance for user workloads. It must be enabled:
+The lab uses community llama.cpp `server-b9994` on CPU and a third-party GGUF quantization of Granite 4.2 3B. It does not deploy OpenShift AI, vLLM, or Red Hat AI Inference Server.
 
-```yaml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: cluster-monitoring-config
-  namespace: openshift-monitoring
-data:
-  config.yaml: |
-    enableUserWorkload: true
-```
+An init container downloads the model into a PVC, verifies a SHA-256 checksum obtained from model metadata, and only then promotes the download to the model file. Token authentication is optional for the public download. A failed or unavailable integrity check stops initialization. Integrity against the hosting service's checksum is not independent provenance or a model safety evaluation.
 
-A `ServiceMonitor` CRD tells Prometheus to scrape the OTel Collector's Prometheus endpoint:
+Performance depends on model size, quantization, CPU instructions, concurrency, and cluster load. The repository does not promise a token rate, latency SLA, or a fixed live-demo response time.
 
-```yaml
-apiVersion: monitoring.coreos.com/v1
-kind: ServiceMonitor
-metadata:
-  name: otel-collector-monitor
-  namespace: agent-demo
-spec:
-  selector:
-    matchLabels:
-      app.kubernetes.io/name: otel-collector-collector
-  endpoints:
-    - port: prometheus
-      interval: 10s
-```
+### Ownership and shared state
 
-#### 3.5.3 Red Hat build of Perses (Cluster Observability Operator 1.5)
+Preflight rejects named-resource collisions before provisioning. Existing namespaces are not relabeled. Cleanup checks ownership and preserves resources it cannot establish as belonging to the lab.
 
-The Cluster Observability Operator (COO) provides Perses as a dashboard engine integrated into the OpenShift console. Dashboards are defined as `PersesDashboard` CRs using the `v1alpha2` API:
+Shared monitoring settings are merged rather than replaced. Existing UIPlugin/datasource objects are preserved; the lab uses their configuration as-is. An incompatible administrator-managed object needs administrator coordination.
 
-```yaml
-apiVersion: perses.dev/v1alpha2
-kind: PersesDashboard
-metadata:
-  name: agent-security
-  namespace: agent-demo
-spec:
-  display:
-    name: "AI Agent Security - Authorization Dashboard"
-  duration: "15m"
-  refreshInterval: "10s"
-  variables: []
-  layouts:
-    - kind: Grid
-      spec:
-        display:
-          title: "Overview"
-        items: [...]
-  panels:
-    auth-decisions:
-      kind: Panel
-      spec:
-        display:
-          name: "Authorization Decisions"
-        queries:
-          - kind: TimeSeriesQuery
-            spec:
-              plugin:
-                kind: PrometheusTimeSeriesQuery
-                spec:
-                  query: 'sum by (decision) (agent_auth_requests_total)'
-```
+Cleanup removes eligible lab-owned named resources and inspects namespaced kinds before deleting a lab-owned namespace. Foreign or unreadable contents keep the namespace intact. Operators and the cluster remain. The Keycloak namespace remains because it may contain the RHBK Operator.
 
-**Important:** The `v1alpha2` API requires explicit `kind` fields on every object (panels, layouts, queries). The older `v1alpha1` is deprecated and will not work.
+The ownership marker is not cryptographic proof. These procedures assume trusted administrators and no concurrent ownership changes. Use a dedicated environment. The Bash entry points use the same Ansible roles and cleanup policy.
 
-#### Metrics Reference
+## 7. Operational requirements beyond the lab
 
-| Metric | Type | Labels | Description |
-|--------|------|--------|-------------|
-| `agent_auth_requests_total` | Counter | `client_id`, `action`, `decision` | Total authorization decisions. `decision` is one of: `authorized`, `denied`, `unauthorized` |
-| `agent_scope_violations_total` | Counter | `client_id`, `action`, `detail` | Scope violation attempts. `detail` contains the missing scope (e.g., `secrets:read required`) |
+| Area | Demonstration | Production design work |
+|---|---|---|
+| Identity | Public client-secret defaults | Credential lifecycle, protected storage, per-client access, rotation |
+| Database | Single RHBK instance with dev-file/H2 | Supported external database, backup/restore, availability |
+| Transport | Edge TLS; lab certificate bypasses; internal HTTP | Trusted chains, restricted proxy trust, network isolation, internal encryption as required |
+| Authorization | Static operation scopes | Resource/tenant context, least privilege, policy ownership and change control |
+| Audit | Process-local list; public REST reader | Authenticated access, durable delivery, retention, correlation, integrity, privacy controls |
+| Inference | Community CPU runtime and sample model | Supported serving configuration, capacity, model provenance and evaluation |
+| Availability | Single application replica | Replicas, consistent policy, bounded state, failure recovery, observability |
+| Protocol | Three-tool MCP profile | Full client interoperability, protocol/security testing, rate limits, robust HTTP serving |
+| Supply chain | Mutable tags and package resolution | Reviewed versions, digests, scanning, signatures, SBOM and patch policy |
 
----
+Introspection and local JWT validation are alternatives, not “lab” and “production” categories. Similarly, a dashboard is not compliance. Controls can contribute evidence, but compliance depends on the organization's requirements, implementation, operation, and assessment.
 
-## 4. Security Architecture
+Kubernetes RBAC governs requests reaching the Kubernetes API server. This application's tool calls do not reach that server, so its RBAC does not authorize them automatically. A real Kubernetes-integrated tool server must also enforce appropriate Kubernetes identity and RBAC; application OAuth does not replace that layer.
 
-### 4.1 OAuth2 Client Credentials Flow (RFC 6749)
+Workload identity and service-mesh policy can complement client identity. ServiceAccount tokens can be verified with TokenReview or OIDC discovery; SPIFFE supports X.509-SVIDs and JWT-SVIDs; meshes can consume request identity and claims for policy. The question is which component enforces which decision, not an inherent inability of these mechanisms to authorize requests.
 
-The Client Credentials Flow is the machine-to-machine OAuth2 flow. No human interaction, no browser redirect, no consent screen.
+## 8. Verification and troubleshooting
 
-```
-┌──────────┐                          ┌────────────┐
-│  Agent   │ ──── client_id + ────────>│   RHBK     │
-│          │      client_secret        │            │
-│          │ <── access_token ─────────│  (IdP)     │
-│          │     (with scopes)         │            │
-└────┬─────┘                          └────────────┘
-     │
-     │  Authorization: Bearer <token>
-     ▼
-┌──────────────┐                      ┌────────────┐
-│  Target API  │ ── introspect ───────>│   RHBK     │
-│  / MCP Server│    token              │            │
-│              │ <── active: true ─────│  (verify)  │
-│  (PEP)      │     scope, azp, aud   │            │
-└──────────────┘                      └────────────┘
-```
+Run the [full setup acceptance cycle](guide-setup.md#7-full-acceptance-cycle). It covers cleanup, deployment, convergence, all nine scenarios, and REST/MCP metric acceptance.
 
-**Token request:**
-```bash
-curl -X POST "$KEYCLOAK_URL/realms/agents/protocol/openid-connect/token" \
-  -d "grant_type=client_credentials" \
-  -d "client_id=deployment-agent" \
-  -d "client_secret=<secret>"
-```
+The local suite exercises behavior without a cluster, including error paths. It is necessary but not sufficient evidence for an Operator-managed deployment. Check the dashboard visually and inspect alert state separately.
 
-**Token content (decoded JWT payload):**
-```json
-{
-  "iss": "https://keycloak-keycloak.apps.<cluster>/realms/agents",
-  "azp": "deployment-agent",
-  "scope": "deployments:read deployments:write",
-  "aud": ["target-api"],
-  "exp": 1730000000,
-  "iat": 1729999700
-}
-```
+For failures, use the [troubleshooting guide](guide-troubleshooting.md). Do not bypass an integrity check, remove an instance filter, relabel a foreign object, or convert a protocol error into a successful refusal.
 
-### 4.2 Token Introspection (RFC 7662)
+## 9. Further reading
 
-The Target API uses server-side token introspection rather than local JWT validation. This means:
-
-- The token is validated against Keycloak on every request
-- Token revocation is immediately effective
-- No need to distribute or cache JWKS keys
-- Trade-off: one extra network round-trip per request
-
-### 4.3 Scope-Based Authorization Model
-
-Authorization follows a simple deny-by-default model:
-
-1. If `REQUIRE_AUTH=false`, all actions are allowed (demonstrates the problem)
-2. If `REQUIRE_AUTH=true`:
-   - No token → 401 Unauthorized
-   - Token invalid/expired → 401 Unauthorized
-   - Token valid but missing required scope → 403 Forbidden (logged as violation)
-   - Token valid with required scope → 200 OK (logged with identity)
-
-### 4.4 Audit Trail Design
-
-Every authorization decision is logged both in the application audit trail (in-memory, accessible via `/api/audit`) and via OpenTelemetry metrics.
-
-**Application-level audit entry (authenticated):**
-```json
-{
-  "action": "GET /api/deployments",
-  "agent": "service-account-deployment-agent",
-  "client_id": "deployment-agent",
-  "scopes": "deployments:read deployments:write",
-  "authorized": true
-}
-```
-
-**Application-level audit entry (violation):**
-```json
-{
-  "action": "GET /api/secrets",
-  "agent": "service-account-deployment-agent",
-  "authorized": false,
-  "error": "SCOPE VIOLATION: secrets:read not granted"
-}
-```
-
-**Application-level audit entry (no auth):**
-```json
-{
-  "action": "GET /api/secrets",
-  "agent": "UNKNOWN (no auth)",
-  "authorized": true,
-  "note": "NO AUTHENTICATION ENFORCED"
-}
-```
-
----
-
-## 5. Demo Scenarios
-
-### 5.1 Scenario 1: No Authentication (The Problem)
-
-**What it demonstrates:** An AI agent accessing a sensitive infrastructure API with zero identity, zero scope enforcement, and zero audit trail.
-
-**Agent command:**
-```bash
-python3 agent.py \
-  --target https://target-api-unsecured-agent-demo.apps.<cluster> \
-  --scenario no-auth \
-  --no-verify
-```
-
-**What happens:**
-1. Agent calls `GET /api/deployments` - succeeds (200)
-2. Agent calls `GET /api/secrets` - succeeds (200)
-3. Agent calls `POST /api/deployments` (creates `crypto-miner`) - succeeds (201)
-4. Agent calls `DELETE /api/deployments/1` - succeeds (200)
-5. Audit log shows all entries as "UNKNOWN (no auth)"
-
-**Key takeaway:** Without authentication, any agent can access any resource. The audit trail is useless - there is no way to identify who performed which action.
-
-### 5.2 Scenario 2: With RHBK Authentication (The Solution)
-
-**What it demonstrates:** The same agent, now with OAuth2 identity via RHBK. Every action is logged with the agent's `client_id` and scopes.
-
-**Agent command:**
-```bash
-python3 agent.py \
-  --target https://target-api-secured-agent-demo.apps.<cluster> \
-  --scenario with-auth \
-  --keycloak-url https://keycloak-keycloak.apps.<cluster> \
-  --client-id deployment-agent \
-  --client-secret <secret> \
-  --no-verify
-```
-
-**What happens:**
-1. Agent authenticates with RHBK, receives scoped token
-2. Agent calls `GET /api/deployments` - succeeds (200), logged with `client_id=deployment-agent`
-3. Audit log shows every action with full identity: agent name, client_id, scopes, authorization status
-
-**Key takeaway:** With RHBK, every agent action has cryptographic traceability. We know exactly who did what, when, and whether they were authorized.
-
-### 5.3 Scenario 3: Scope Violation (The Boundary Test)
-
-**What it demonstrates:** An agent (or LLM) attempts to access a resource outside its authorized scope. The server blocks the request and logs the violation.
-
-**Agent command:**
-```bash
-python3 agent.py \
-  --target https://target-api-secured-agent-demo.apps.<cluster> \
-  --scenario scope-violation \
-  --keycloak-url https://keycloak-keycloak.apps.<cluster> \
-  --client-id deployment-agent \
-  --client-secret <secret> \
-  --no-verify
-```
-
-**What happens:**
-1. Agent authenticates with RHBK (scopes: `deployments:read`, `deployments:write`)
-2. Agent calls `GET /api/deployments` - succeeds (200)
-3. Agent calls `GET /api/secrets` - **denied** (403) - missing `secrets:read` scope
-4. Audit log records the violation with the agent's identity and the reason for denial
-
-**The "aha moment":** In the LLM-powered variant, the model rationally decides it needs to read secrets for a "security review." That reasoning is correct - but the authorization policy overrides the LLM's autonomous decision. The LLM's intelligence is never the security boundary.
-
----
-
-## 6. Agent Implementations
-
-### 6.1 agent.py - Simple REST Agent
-
-| Property | Value |
-|----------|-------|
-| Protocol | HTTP REST (direct API calls) |
-| LLM | None (scripted scenarios) |
-| Transport | `urllib.request` with optional SSL context |
-| Auth | OAuth2 Client Credentials via RHBK |
-
-This agent directly calls the Target API endpoints in a scripted sequence. It demonstrates the three scenarios without LLM involvement, making the authorization flow clear and deterministic.
-
-### 6.2 llm_agent.py - LLM-Powered REST Agent
-
-| Property | Value |
-|----------|-------|
-| Protocol | HTTP REST (LLM decides which calls to make) |
-| LLM | OpenAI-compatible API (llama.cpp / `/v1/chat/completions`) |
-| Model | IBM Granite 4.2 3B (display name) |
-| Transport | `urllib.request` with optional SSL context |
-| Auth | OAuth2 Client Credentials via RHBK |
-
-The LLM receives a task prompt and a list of available tools. It responds with tool names to call. The agent parses the LLM's response and executes the corresponding API calls. This demonstrates that even when the LLM autonomously decides to access secrets, the server-side authorization boundary blocks the action.
-
-**LLM call flow:**
-```
-Task prompt + Tool descriptions → LLM → Tool name list → Agent → API calls with token
-```
-
-### 6.3 mcp_llm_agent.py - MCP LLM Agent
-
-| Property | Value |
-|----------|-------|
-| Protocol | JSON-RPC 2.0 (MCP specification) |
-| LLM | OpenAI-compatible API (llama.cpp / `/v1/chat/completions`) |
-| Model | IBM Granite 4.2 3B (display name) |
-| Transport | `urllib.request` with optional SSL context |
-| Auth | OAuth2 Client Credentials via RHBK |
-
-This is the most complete agent implementation. It uses the MCP protocol:
-
-1. `initialize` - handshake with the MCP Server
-2. `tools/list` - discover available tools
-3. LLM decides which tools to call based on the task
-4. `tools/call` - execute each tool with the OAuth2 token
-
-### 6.4 SSL Context Support
-
-All three agents support the `--no-verify` flag for OpenShift Route TLS certificates:
-
-```python
-SSL_CONTEXT = None
-
-if args.no_verify:
-    SSL_CONTEXT = ssl.create_default_context()
-    SSL_CONTEXT.check_hostname = False
-    SSL_CONTEXT.verify_mode = ssl.CERT_NONE
-```
-
-All `urllib.request.urlopen()` calls pass `context=SSL_CONTEXT` to use this configuration. This is necessary when the OpenShift cluster uses self-signed or internally-signed TLS certificates.
-
----
-
-## 7. Troubleshooting
-
-### 7.1 Token Introspection Returns `active: false`
-
-**Symptom:** Agent obtains a token successfully from the external RHBK URL, but the Target API's introspection call (via internal Service URL) returns `{"active": false}`.
-
-**Root cause:** Keycloak derives the issuer from the incoming request. When introspection arrives via `http://keycloak-service.keycloak.svc:8080`, Keycloak computes the issuer as `http://keycloak-service.keycloak.svc:8080/realms/agents`. This doesn't match the token's `iss` claim (`https://keycloak-keycloak.apps.<cluster>/realms/agents`), so Keycloak reports the token as inactive.
-
-**Fix:**
-1. Ensure RHBK has `proxy.headers: xforwarded` in the Keycloak CR
-2. Set `KEYCLOAK_FRONTEND_HOSTNAME` env var on the Target API to the external hostname
-3. The Target API adds `X-Forwarded-Proto: https` and `X-Forwarded-Host: <hostname>` to introspection requests
-
-**Verification:**
-```bash
-# Get a token via external URL
-TOKEN=$(curl -sk -X POST "https://keycloak-keycloak.apps.<cluster>/realms/agents/protocol/openid-connect/token" \
-  -d "grant_type=client_credentials&client_id=deployment-agent&client_secret=<secret>" | jq -r .access_token)
-
-# Introspect via internal URL WITH forwarded headers
-curl -s -X POST "http://keycloak-service.keycloak.svc:8080/realms/agents/protocol/openid-connect/token/introspect" \
-  -H "X-Forwarded-Proto: https" \
-  -H "X-Forwarded-Host: keycloak-keycloak.apps.<cluster>" \
-  -d "token=$TOKEN&client_id=target-api&client_secret=<target-api-secret>"
-```
-
-### 7.2 HuggingFace Model Download Returns 401
-
-**Symptom:** The init container downloading the Granite model gets HTTP 401 from HuggingFace.
-
-**Root cause:** The model repository requires authentication (gated model or HuggingFace rate limiting).
-
-**Fix:**
-1. Create a HuggingFace account and accept the model's license/terms
-2. Generate an access token at huggingface.co/settings/tokens
-3. Create the Kubernetes secret:
-   ```bash
-   oc create secret generic hf-token \
-     --from-literal=hf-token=$HF_TOKEN \
-     -n llm-serving
-   ```
-4. Mount the secret in the init container and pass as `Authorization: Bearer` header
-
-### 7.3 PVC Multi-Attach Errors
-
-**Symptom:** New LLM server pod stays in `ContainerCreating` with `Multi-Attach error for volume`.
-
-**Root cause:** The previous pod still holds the PVC. ReadWriteOnce PVCs can only be attached to one node at a time.
-
-**Fix:**
-```bash
-# Scale down old ReplicaSet
-oc scale rs <old-rs-name> --replicas=0 -n llm-serving
-
-# If the old pod is stuck terminating
-oc delete pod <old-pod-name> --force --grace-period=0 -n llm-serving
-```
-
-### 7.4 PersesDashboard Schema Errors
-
-**Symptom:** PersesDashboard CR fails validation or panels don't render.
-
-**Root cause:** The `v1alpha2` API requires explicit `kind` fields on every object. Common missing `kind` values:
-
-| Object | Required `kind` |
-|--------|----------------|
-| Panel | `Panel` |
-| Layout | `Grid` |
-| Query | `TimeSeriesQuery` |
-| Plugin (Prometheus) | `PrometheusTimeSeriesQuery` |
-| Plugin (Panel type) | `TimeSeriesChart`, `StatChart`, `BarChart` |
-
-**Fix:** Ensure every panel, layout, and query in the PersesDashboard spec includes the appropriate `kind` field.
-
-### 7.5 MCP Server Route Points to Wrong Service
-
-**Symptom:** MCP Server route returns 503 or connection refused.
-
-**Root cause:** The Helm chart creates a Service named `mcp-server-kubernetes-mcp-server`, not `mcp-server`.
-
-**Fix:**
-```bash
-# Check the actual service name
-oc get svc -n mcp-server
-
-# Delete incorrect route and recreate
-oc delete route mcp-server -n mcp-server
-oc create route edge mcp-server \
-  --service=mcp-server-kubernetes-mcp-server \
-  --port=8080 \
-  -n mcp-server
-```
-
-### 7.6 Audience Validation Failure
-
-**Symptom:** Token introspection returns `active: false` even with correct issuer. Affected after upgrading to Keycloak 26.6.2+.
-
-**Root cause:** Keycloak 26.6.2 added audience validation to the introspection endpoint. The introspecting client (`target-api`) must be present in the token's `aud` claim.
-
-**Fix:** Add an `oidc-audience-mapper` protocol mapper to each agent client that includes `target-api` in the audience. See Section 3.1 for the mapper configuration.
-
----
-
-## 8. Production Considerations
-
-### 8.1 Demo vs Production Comparison
-
-| Aspect | Demo | Production |
-|--------|------|-----------|
-| Token validation | Server-side introspection per request | Local JWT validation with cached JWKS keys |
-| Tool-call parsing | Heuristic (regex on LLM output) | Structured tool calling API (native function calling) |
-| Secret management | CLI arguments and env vars | Kubernetes Secrets, HashiCorp Vault, or Workload Identity |
-| Transport security | Self-signed TLS with `--no-verify` | CA-signed certificates with strict TLS |
-| Keycloak database | H2 (in-memory, dev mode) | PostgreSQL with HA (operator-managed) |
-| State persistence | In-memory (audit log lost on restart) | Persistent storage + SIEM integration |
-| Token lifetime | Default (5 minutes) | Short-lived (1-2 minutes) with proactive refresh |
-| Monitoring | Perses dashboard | SIEM integration + alerting (PagerDuty, OpsGenie) |
-| Availability | Single replica | Multi-replica with pod disruption budgets |
-| Model serving | llama.cpp on CPU | Red Hat AI Inference Server (vLLM) on GPU |
-
-### 8.2 Token Validation: Introspection vs Local JWT
-
-**Introspection (used in demo):**
-- Pros: Immediate revocation, simple implementation, always current
-- Cons: Network latency per request, Keycloak as single point of failure
-
-**Local JWT validation (recommended for production):**
-- Pros: No network call, microsecond validation, works if Keycloak is briefly unavailable
-- Cons: Token revocation not immediate (wait for expiry), must cache and refresh JWKS keys
-
-```python
-# Production approach using PyJWT
-import jwt
-from jwt import PyJWKClient
-
-jwks_client = PyJWKClient(f"{KEYCLOAK_URL}/realms/agents/protocol/openid-connect/certs")
-
-def validate_token(token):
-    signing_key = jwks_client.get_signing_key_from_jwt(token)
-    return jwt.decode(token, signing_key.key, algorithms=["RS256"],
-                      audience="target-api",
-                      issuer=f"{KEYCLOAK_URL}/realms/agents")
-```
-
-### 8.3 Keycloak Authorization Services
-
-The demo uses simple scope-based authorization. Keycloak's Authorization Services provide much richer controls:
-
-| Feature | Description |
-|---------|-------------|
-| Resource-based policies | Define policies per resource (e.g., per-deployment access) |
-| Role-based policies | Map agent roles to permissions |
-| Attribute-based policies (ABAC) | Policies based on token attributes, request context, time |
-| Aggregated policies | Combine multiple policies with AND/OR logic |
-| Permission evaluation API | Evaluate permissions without executing the action |
-
-### 8.4 Complementary Technologies
-
-| Technology | Complements Keycloak For |
-|-----------|-------------------------|
-| SPIFFE/SPIRE | Workload identity at the transport layer (mTLS between pods) |
-| OPA/Gatekeeper | Cross-system policy enforcement, dynamic context-based decisions |
-| Falco | Runtime security monitoring and anomaly detection |
-| Red Hat ACS | Kubernetes-native security scanning and policy enforcement |
-
----
-
-## 9. Red Hat Product Versions
-
-| Product | Version | Component |
-|---------|---------|-----------|
-| Red Hat OpenShift | 4.22 | Cluster platform |
-| Red Hat build of Keycloak (RHBK) | 26.6 | Identity and access management |
-| Red Hat build of OpenTelemetry | 3.10 | Metrics collection |
-| Red Hat build of Perses | via COO 1.5 | Dashboard visualization |
-| Cluster Observability Operator (COO) | 1.5 | Perses + monitoring integration |
-| Red Hat Kubernetes MCP Server | 0.1.0 | MCP protocol endpoint |
-| UBI9 Python 3.12 | Latest | Target API base image |
-| IBM Granite 4.2 3B Instruct | Q4_K_M GGUF | Language model |
-| llama.cpp | server-b9994 | CPU inference engine |
-
-### Cluster Hardware
-
-| Component | Specification |
-|-----------|--------------|
-| CPU | Intel Xeon Silver 4314 (AVX-512) |
-| Workers | 3 nodes |
-| CPU per worker | 16 cores |
-| RAM per worker | 32 GB |
-| GPU | None (CPU inference only) |
-
----
-
-## 10. References
-
-### Standards and Specifications
-
-- [RFC 6749 - The OAuth 2.0 Authorization Framework](https://datatracker.ietf.org/doc/html/rfc6749) - Defines the Client Credentials Flow
-- [RFC 7662 - OAuth 2.0 Token Introspection](https://datatracker.ietf.org/doc/html/rfc7662) - Server-side token validation
-- [Model Context Protocol (MCP) Specification](https://spec.modelcontextprotocol.io/) - Agent-to-tool communication standard
-- [OWASP MCP Top 10](https://owasp.org/www-project-mcp-top-10/) - Security risks for MCP deployments
-
-### Red Hat Documentation
-
-- [Red Hat build of Keycloak 26 - Server Guide](https://docs.redhat.com/en/documentation/red_hat_build_of_keycloak/26.0/)
-- [Keycloak Operator Guide (k8s.keycloak.org/v2beta1)](https://www.keycloak.org/operator/installation)
-- [Red Hat build of OpenTelemetry 3.10](https://docs.redhat.com/en/documentation/red_hat_build_of_opentelemetry/)
-- [Cluster Observability Operator](https://docs.redhat.com/en/documentation/openshift_container_platform/4.17/html/cluster_observability_operator/)
-- [OpenShift User Workload Monitoring](https://docs.redhat.com/en/documentation/openshift_container_platform/4.17/html/monitoring/)
-- [Red Hat Kubernetes MCP Server](https://github.com/containers/kubernetes-mcp-server)
-- [Red Hat AI Inference Server](https://docs.redhat.com/en/documentation/red_hat_ai_inference_server/)
-
-### IBM and Model References
-
-- [IBM Granite 4.2 Models](https://www.ibm.com/granite)
-- [Granite 4.2 3B GGUF (bartowski)](https://huggingface.co/bartowski/granite-4.2-3b-GGUF)
-- [llama.cpp Server Documentation](https://github.com/ggml-org/llama.cpp/blob/master/examples/server/README.md)
-
-### Related Presentations
-
-- "Who Authorized That Agent? Securing AI Agents on Kubernetes with Keycloak" - KubeCon + CloudNativeCon Europe 2027 (upstream/vendor-neutral version)
-
----
-
-*This document accompanies the Summit Connect 2026 Breakout Session: "Quem autorizou esse agente? Seguranca para agentes de IA no OpenShift com Red Hat build of Keycloak"*
-
-*For questions or follow-up discussions, contact: Alexon Oliveira (<your-email>)*
+- [OAuth 2.0 client credentials, RFC 6749](https://datatracker.ietf.org/doc/html/rfc6749#section-4.4)
+- [Token introspection, RFC 7662](https://datatracker.ietf.org/doc/html/rfc7662)
+- [MCP Streamable HTTP, version 2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
+- [MCP authorization](https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization)
+- [Red Hat build of Keycloak documentation](https://docs.redhat.com/en/documentation/red_hat_build_of_keycloak)
+- [Red Hat build of OpenTelemetry documentation](https://docs.redhat.com/en/documentation/red_hat_build_of_opentelemetry)
+- [OpenShift monitoring](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/html/monitoring/)
+- [COO console-integrated Perses dashboards](https://docs.redhat.com/en/documentation/red_hat_openshift_cluster_observability_operator/1-latest/html/ui_plugins_for_red_hat_openshift_cluster_observability_operator/perses-dashboard)
+- [Keycloak Ansible collection](https://collections.ansiblemiddleware.com/keycloak/main/)

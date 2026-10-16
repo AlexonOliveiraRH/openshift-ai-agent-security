@@ -1,17 +1,4 @@
-# Helm values for Red Hat Kubernetes MCP Server
-# After install, an OpenShift Route is created by the Ansible role
-# or manually: oc create route edge mcp-server \
-#   --service=mcp-server-kubernetes-mcp-server --port=8080 -n mcp-server
----
-replicaCount: 1
-
-ingress:
-  enabled: false
-
-resources:
-  limits:
-    cpu: 500m
-    memory: 256Mi
-  requests:
-    cpu: 100m
-    memory: 128Mi
+# No Helm chart is deployed for MCP.
+# The demo application implements /mcp alongside REST.
+# Configure and verify it with:
+# ansible-playbook ansible/deploy.yml -i ansible/inventory/hosts.yml --tags mcp_server

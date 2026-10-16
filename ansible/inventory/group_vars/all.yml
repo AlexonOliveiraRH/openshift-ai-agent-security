@@ -21,7 +21,10 @@ deployment_agent_secret: "deployment-agent-secret"
 admin_agent_secret: "admin-agent-secret"
 
 # Target API
-target_api_image: "quay.io/alexonoliveira/target-api:latest"
+target_api_image: "{{ lookup('env', 'TARGET_API_IMAGE') | default('', true) }}"
+mcp_audience: target-api-mcp
+mcp_resource_url: ""
+mcp_allowed_origins: []
 
 # LLM Server
 # Must match the container memory request in manifests/04-llm-server.yaml.
@@ -29,12 +32,8 @@ target_api_image: "quay.io/alexonoliveira/target-api:latest"
 # variable cannot quietly describe something the deployment does not do.
 llm_server_memory_request: "4Gi"
 hf_token: "{{ lookup('env', 'HF_TOKEN') | default('', true) }}"
-llm_model_url: "https://huggingface.co/bartowski/granite-4.2-3b-GGUF/resolve/main/granite-4.2-3b-Q4_K_M.gguf"
-llm_model_filename: "granite-4.2-3b-instruct-Q4_K_M.gguf"
 
-# MCP Server
-mcp_server_chart: "oci://ghcr.io/containers/charts/kubernetes-mcp-server"
-mcp_server_chart_version: "0.1.0"
+# ns_mcp_server is used only to clean up a previously installed lab-owned release.
 
 # Monitoring
 enable_user_workload_monitoring: true

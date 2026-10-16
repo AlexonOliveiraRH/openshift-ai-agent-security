@@ -1,20 +1,9 @@
-"""Three-state outcome for a demo run.
+"""Evidence-based scenario outcomes.
 
-A scenario can end three ways, and conflating them is how a demo comes to
-assert things that did not happen:
-
-  demonstrated   the thing the scenario claims actually occurred and was
-                 observed - the secrets read was attempted and refused
-  contradicted   the opposite occurred - the secrets read succeeded
-  inconclusive   nothing was learned - the model named no tool, inference
-                 failed, the endpoint was unreachable
-
-Before this existed, the scope-violation scenario printed "RHBK's scope
-enforcement blocked it" at the end of every run, including runs where the
-agent never called the secrets endpoint. An inconclusive run looked
-identical to a successful one, on stage and in CI.
-
-Exit codes let a script tell them apart.
+Exit 0: the required observations demonstrate the scenario.
+Exit 1: usable observations contradict the expected behavior.
+Exit 2: transport, inference, or evidence is insufficient.
+A contradiction takes precedence when combining scenarios.
 """
 
 EXIT_DEMONSTRATED = 0

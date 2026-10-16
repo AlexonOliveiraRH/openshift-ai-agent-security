@@ -1,17 +1,8 @@
-"""Checking that the audit trail records *this* run.
+"""Audit evidence for sequential REST requests and correlated MCP calls.
 
-Scenario 2 asserts "every action is logged with the agent's client_id, so
-we know exactly who did what". Establishing that needs three things to
-hold, and each was wrong at some point:
-
-  - a baseline that was actually read. A failed GET returning no entries
-    is not an empty trail, and treating it as one lets an entry left by an
-    earlier run count as new.
-  - a trail that is still the same trail. A restart replaces it, and the
-    replacement can be longer than the baseline, so "it did not shrink" is
-    not continuity.
-  - an entry for the exact action. Matching the path alone let a recorded
-    POST stand in for a GET that was never recorded.
+REST requires readable, continuing snapshots and exact client/method/path
+matches. MCP additionally requires the request ID and application instance.
+Neither process-local trail provides durable production audit storage.
 """
 
 
@@ -55,12 +46,7 @@ def entries_added(before, after):
 
 
 def refusal(entries, client_id, method, path, required_scope=None):
-    """The entry recording *this* client being refused *this* call.
-
-    `if violations:` accepted any new entry with authorized=false - a
-    refused DELETE on deployments, or another client's refusal, both
-    stood in for the secrets read the scenario is about.
-    """
+    """Find a refusal matching the client, method, path, and required scope."""
     wanted = f"{method} {path}"
     for entry in entries or []:
         if entry.get("client_id") != client_id:
@@ -91,3 +77,18 @@ def traces(entries, client_id, method, path):
             continue
         return entry
     return None
+
+
+def mcp_trace(entries, client_id, tool, request_id, instance_id, decision):
+    """Find the decision for this MCP call, client, tool, and process."""
+    if request_id is None or not instance_id:
+        return None
+    matches = [entry for entry in entries or [] if isinstance(entry, dict)
+               and entry.get("transport") == "mcp" and entry.get("client_id") == client_id
+               and entry.get("tool") == tool and entry.get("request_id") == request_id
+               and entry.get("instance_id") == instance_id]
+    if len(matches) != 1:
+        return None
+    entry = matches[0]
+    return entry if (entry.get("decision") == decision
+                    and entry.get("authorized") is (decision == "AUTHORIZED")) else None

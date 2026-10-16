@@ -1,43 +1,31 @@
 ---
-# Ownership cannot be inferred from a name. "llm-models", "hf-token" and
-# "target-api-secured" are ordinary names, and another workload on this
-# cluster may already use one of them. Two things go wrong if the lab
-# ignores that: deploy overwrites an object that is not its own, and
-# cleanup later deletes it.
-#
-# Labelling on the way in does not fix it either - `oc apply` would stamp
-# the ownership label onto the pre-existing object, and cleanup would then
-# have every reason to believe the lab created it.
-#
-# So the collision is refused here, before anything is written. After this
-# gate passes, every object in lab_objects either does not exist or already
-# belongs to the lab, and cleanup's label check is sound.
+# Check API access, capacity, namespace consistency, and resource ownership before writes.
 
 - name: Load the shared object inventory
   ansible.builtin.include_vars:
     file: "{{ playbook_dir }}/../manifests/lab-objects.yml"
 
-# The inventory carries literal namespace names so the Bash path can parse
-# it. If someone retargets the lab by changing ns_* without updating the
-# file, preflight would check the wrong namespaces and report a clean
-# cluster that is not the one being deployed to.
+- name: Require an application image supplied by the operator
+  ansible.builtin.assert:
+    that:
+      - target_api_image | length > 0
+      - "'<' not in target_api_image and '>' not in target_api_image"
+    fail_msg: "Set TARGET_API_IMAGE or target_api_image to your published application image; see docs/guide-setup.md."
+  when: "('all' in ansible_run_tags) or ('target_api' in ansible_run_tags) or ('mcp_server' in ansible_run_tags)"
+
 - name: Refuse to run if the namespace variables and the inventory disagree
   ansible.builtin.fail:
     msg: >-
-      ns_keycloak/ns_agent_demo/ns_llm_serving/ns_mcp_server are set to
-      {{ [ns_keycloak, ns_agent_demo, ns_llm_serving, ns_mcp_server] }},
+      ns_keycloak/ns_agent_demo/ns_llm_serving are set to
+      {{ [ns_keycloak, ns_agent_demo, ns_llm_serving] }},
       but manifests/lab-objects.yml lists
       {{ lab_objects | map(attribute='ns') | reject('equalto', '') | unique | list }}.
       Update manifests/lab-objects.yml to match, or the preflight check and
       cleanup would both look at the wrong namespaces.
   when: >-
     (lab_objects | map(attribute='ns') | reject('equalto', '') | unique | sort | list)
-    != ([ns_keycloak, ns_agent_demo, ns_llm_serving, ns_mcp_server] | unique | sort | list)
+    != ([ns_keycloak, ns_agent_demo, ns_llm_serving] | unique | sort | list)
 
-# The three operators are documented prerequisites, installed by hand from
-# OperatorHub. Without them the run dies later with "Failed to find exact
-# match for k8s.keycloak.org/v2beta1.Keycloak", which says nothing about
-# what to install. Check the CRDs up front and name the operator.
 - name: Check that the prerequisite operators are installed
   kubernetes.core.k8s_info:
     api_version: apiextensions.k8s.io/v1
@@ -55,8 +43,6 @@
   loop_control:
     label: "{{ item.crd }}"
   register: prereq_crds
-  # Here absence is the thing being measured, so a NotFound is a result
-  # rather than an error. Any other failure still has to stop the run.
   failed_when: >-
     prereq_crds is failed and
     not (prereq_crds.msg | default('') is search('(?i)not *found'))
@@ -80,19 +66,6 @@
     | selectattr('resources', 'equalto', [])
     | list | length > 0
 
-# The LLM server asks for a memory request that a compact cluster - three
-# control-plane nodes doing double duty - often cannot satisfy. The only
-# symptom is a pod stuck in Pending while "Wait for LLM server deployment"
-# burns the full timeout and then fails with nothing useful. Work out the
-# real headroom now and say exactly how much is missing.
-#
-# Allocatable is not free. What matters is allocatable minus what running
-# pods already request on that node, which is what the scheduler compares
-# against.
-# k8s_to_bytes: Kubernetes quantities are Ki/Mi/Gi; Ansible's
-# human_to_bytes wants KB/MB/GB and treats them as 1024-based, so dropping
-# the trailing "i" gives the right number. The lab's manifests use binary
-# units throughout, which is what makes this substitution safe.
 - name: Read nodes
   kubernetes.core.k8s_info:
     api_version: v1
@@ -107,12 +80,6 @@
       - status.phase=Running
   register: preflight_pods
 
-# A re-run of deploy must not be refused because the lab's own LLM server
-# is already holding the memory the check is looking for. Count what the
-# lab's existing pod requests as free, since a re-apply reuses it rather
-# than asking for a second one. Without this, the first deploy passed and
-# every subsequent one failed with "short by 4Gi" while the pod it was
-# measuring sat there healthy.
 - name: Work out free memory on each node, discounting the lab's own LLM pod
   vars:
     _on_node: >-
@@ -146,9 +113,6 @@
   loop_control:
     label: "{{ item.metadata.name }}"
 
-# llm_server_memory_request only means something if it is the number the
-# deployment actually uses. Read it out of the manifest and compare, so the
-# variable cannot drift into describing a request that is not applied.
 - name: Read the memory request the manifest actually sets
   ansible.builtin.set_fact:
     manifest_memory_request: >-
@@ -205,20 +169,10 @@
     kind: "{{ item.kind }}"
     name: "{{ item.name }}"
     namespace: "{{ item.ns }}"
-  # Namespaces are deliberately excluded. Deploying into a project that
-  # already exists is normal and harmless - the namespaces role leaves it
-  # unlabelled and cleanup will not delete it. What must be refused is a
-  # collision on an object *inside* it, which apply would overwrite.
   loop: "{{ lab_objects | rejectattr('ns', 'equalto', '') | list }}"
   loop_control:
     label: "{{ item.kind }}/{{ item.ns }}/{{ item.name }}"
   register: preflight_found
-  # Two outcomes are acceptable: the object is absent, or its CRD is not
-  # installed so no object of that kind can exist. Anything else - a
-  # timeout, an RBAC refusal, an API blip - is a lookup that failed, and a
-  # failed lookup is not evidence that the name is free. Treating it as
-  # such would let the deploy apply over someone else's object and stamp
-  # the lab's ownership label on it.
   failed_when: >-
     preflight_found is failed and
     not (preflight_found.msg | default('') is search('(?i)not *found|resource type|Failed to find exact match'))
@@ -250,9 +204,9 @@
       {% endfor %}
 
       Deploying would overwrite them, and cleanup would later delete them.
-      Either remove them yourself, or point the lab at different namespaces
-      by changing ns_keycloak / ns_agent_demo / ns_llm_serving /
-      ns_mcp_server in inventory/group_vars/all.yml.
+      Select unused resource names or namespaces and update the variables,
+      manifests, and ownership inventory consistently. Do not remove or
+      relabel resources owned by another workload.
   when: preflight_conflicts | length > 0
 
 - name: Report the preflight result

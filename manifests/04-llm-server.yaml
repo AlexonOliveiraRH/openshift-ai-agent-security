@@ -1,10 +1,5 @@
-# llama.cpp Server with IBM Granite 4.2 3B Instruct (Q4_K_M GGUF)
-# CPU inference on Intel Xeon Silver 4314 (AVX-512)
-#
-# Prerequisites:
-#   oc create secret generic hf-token -n llm-serving \
-#     --from-literal=token=$HF_TOKEN
 ---
+# Download or reuse a model only after verifying its format, size, and SHA-256.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -42,40 +37,20 @@ spec:
     spec:
       initContainers:
         - name: download-model
-          # python-312 rather than plain ubi9: the checksum metadata is
-          # JSON, and JSON is parsed with a parser. A regex over it
-          # depended on key order - a payload with "size" before "oid"
-          # produced no checksum and the run carried on unverified.
           image: registry.access.redhat.com/ubi9/python-312:latest
           command:
             - /bin/bash
             - -c
             - |
-              MODEL_PATH="/models/granite-4.2-3b-instruct-Q4_K_M.gguf"
               set -euo pipefail
 
               MODEL_PATH="/models/granite-4.2-3b-instruct-Q4_K_M.gguf"
-              # An air-gapped cluster can supply the checksum directly
-              # instead of reaching the metadata API.
               EXPECTED_SHA256="${EXPECTED_SHA256:-}"
               REPO="bartowski/granite-4.2-3b-GGUF"
               FILE="granite-4.2-3b-Q4_K_M.gguf"
               MODEL_URL="https://huggingface.co/${REPO}/resolve/main/${FILE}"
               PART="${MODEL_PATH}.part"
 
-              # Integrity is checked against the checksum Hugging Face
-              # publishes for this exact file, fetched at run time rather
-              # than pinned here - a hardcoded hash goes stale the moment
-              # the repo is re-uploaded, and a stale hash fails every run.
-              #
-              # A size floor alone is not integrity. It catches an HTML
-              # error page and a connection cut mid-body, and nothing else:
-              # any 1.5 GB of garbage passed it.
-              # Fetch the published checksum. Retried, because a model
-              # accepted without verification is the failure this guards
-              # against - continuing unverified is not an option, so a
-              # transient API outage must be waited out rather than
-              # shrugged off.
               EXPECTED_SHA="$EXPECTED_SHA256"
               EXPECTED_SIZE=""
               [ -n "$EXPECTED_SHA" ] && echo "Using the checksum supplied via EXPECTED_SHA256"
@@ -107,10 +82,6 @@ spec:
               fi
               echo "Expected sha256 $EXPECTED_SHA (${EXPECTED_SIZE} bytes)"
 
-              # One place decides whether a file on disk is acceptable, so
-              # a freshly downloaded file and a reused one are held to the
-              # same standard. Reusing a file that was never validated is
-              # how a truncated GGUF from an older run survived.
               MIN_SIZE=1000000000
               validate() {
                 local path="$1" size
@@ -123,15 +94,10 @@ spec:
                   echo "  size is $size, below the $MIN_SIZE floor" >&2
                   return 1
                 fi
-                # Every GGUF begins with the four bytes "GGUF". Cheap, and
-                # it rejects an HTML page served with 200.
                 if [ "$(head -c 4 "$path")" != "GGUF" ]; then
                   echo "  does not begin with the GGUF magic bytes" >&2
                   return 1
                 fi
-                # No checksum, no verdict. The run aborts earlier if the
-                # checksum could not be obtained, so reaching here without
-                # one is a bug rather than a degraded mode.
                 if [ -z "$EXPECTED_SHA" ]; then
                   echo "  no expected checksum available - refusing to validate" >&2
                   return 1
@@ -159,10 +125,6 @@ spec:
 
               echo "Downloading Granite 4.2 3B Instruct Q4_K_M..."
 
-              # The token goes into a curl config file, not onto the
-              # command line: an -H argument is readable in /proc and in
-              # `ps`, and routing it through `eval` would break on any
-              # shell metacharacter the token contains.
               CONFIG="$(mktemp)"
               chmod 600 "$CONFIG"
               trap 'rm -f "$CONFIG"' EXIT
@@ -173,9 +135,6 @@ spec:
                 echo "No HuggingFace token supplied; downloading anonymously"
               fi
 
-              # Download to .part and rename only after validating, so a
-              # pod killed mid-download can never leave something at the
-              # final path that the next run would trust.
               rm -f "$PART"
               curl -L -f --retry 3 --retry-delay 5 --config "$CONFIG" \
                 -o "$PART" "$MODEL_URL"

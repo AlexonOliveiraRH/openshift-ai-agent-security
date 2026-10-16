@@ -1,4 +1,5 @@
 ---
+# Remove eligible lab-owned resources; preserve foreign objects and unreadable namespaces.
 - name: Cleanup Agent Security Demo from OpenShift
   hosts: localhost
   gather_facts: false
@@ -8,16 +9,11 @@
       ansible.builtin.command: oc whoami
       changed_when: false
 
-    # Same inventory the preflight check used at provision time.
     - name: Load the shared object inventory
       ansible.builtin.include_vars:
         file: "{{ playbook_dir }}/../manifests/lab-objects.yml"
 
   tasks:
-    # UIPlugin, PersesGlobalDatasource and cluster-monitoring-config are
-    # cluster-scoped and shareable. Only remove the ones this lab created,
-    # identified by the label deploy applied. Anything else on the cluster
-    # was here first and stays.
     - name: Find shared observability objects created by this lab
       kubernetes.core.k8s_info:
         api_version: "{{ item.api }}"
@@ -38,7 +34,6 @@
       loop_control:
         label: "{{ item.kind }}/{{ item.name }}"
       register: shared_found
-      ignore_errors: true
 
     - name: Remove only the shared objects this lab created
       kubernetes.core.k8s:
@@ -53,20 +48,16 @@
       when:
         - (item.resources | default([]) | length) > 0
         - (item.resources[0].metadata.labels | default({}))['app.kubernetes.io/created-by'] | default('') == 'agent-security-demo'
-        # For cluster-monitoring-config, also require that nobody added
-        # settings after the lab created it. A label proves who created the
-        # object, not that it still holds only what the lab put there.
         - >-
           item.item.kind != 'ConfigMap' or
           ((item.resources[0].data['config.yaml'] | default('', true) | from_yaml)
             | default({}, true)) == {'enableUserWorkload': true}
-      ignore_errors: true
 
     - name: Report shared objects left in place
       ansible.builtin.debug:
         msg: >-
-          {{ item.item.kind }}/{{ item.item.name }} was not created by this
-          lab and has been left untouched.
+          {{ item.item.kind }}/{{ item.item.name }} does not meet the lab's
+          ownership and safe-cleanup criteria and has been left untouched.
       loop: "{{ shared_found.results }}"
       loop_control:
         label: "{{ item.item.kind }}/{{ item.item.name }}"
@@ -78,22 +69,16 @@
               ((item.resources[0].data['config.yaml'] | default('', true) | from_yaml)
                 | default({}, true)) != {'enableUserWorkload': true})
 
-    # Named objects inside the demo namespaces. Deploy refused to start if
-    # any of these names was already taken (see the preflight role), and it
-    # stamped the ownership label on everything it created. So the label is
-    # the authority here - not the name. Anything without it appeared after
-    # provisioning and is not the lab's to delete.
     - name: Look up the named objects the lab deploys
       kubernetes.core.k8s_info:
         api_version: "{{ item.api }}"
         kind: "{{ item.kind }}"
         name: "{{ item.name }}"
         namespace: "{{ item.ns }}"
-      loop: "{{ lab_objects | rejectattr('ns', 'equalto', '') | list }}"
+      loop: "{{ (lab_objects + legacy_lab_objects) | rejectattr('ns', 'equalto', '') | list }}"
       loop_control:
         label: "{{ item.kind }}/{{ item.ns }}/{{ item.name }}"
       register: lab_found
-      failed_when: false
 
     - name: Remove only the objects carrying the lab ownership label
       kubernetes.core.k8s:
@@ -110,7 +95,6 @@
         - >-
           (item.resources[0].metadata.labels | default({}))
             ['app.kubernetes.io/created-by'] | default('') == lab_owner_label
-      ignore_errors: true
 
     - name: Report named objects left in place
       ansible.builtin.debug:
@@ -128,15 +112,6 @@
           (item.resources[0].metadata.labels | default({}))
             ['app.kubernetes.io/created-by'] | default('') != lab_owner_label
 
-    # Helm knows which objects a release owns. It does not know whose
-    # release it is - `helm uninstall mcp-server` removes a release of that
-    # name regardless of who installed it. Deploy now refuses to start on a
-    # foreign release and labels the one it creates, so the label is the
-    # authority here too.
-    # Helm knows which objects a release owns. It does not know whose
-    # release it is. Deploy refuses a foreign release and labels its own,
-    # so the label decides here too - and the API server applies that
-    # filter, because a Jinja selectattr on a dotted key matches nothing.
     - name: Look for any mcp-server Helm release
       kubernetes.core.k8s_info:
         api_version: v1
@@ -146,7 +121,7 @@
           - "owner=helm"
           - "name=mcp-server"
       register: mcp_release_any
-      failed_when: false
+      no_log: true
 
     - name: Look for an mcp-server Helm release this lab installed
       kubernetes.core.k8s_info:
@@ -158,15 +133,16 @@
           - "name=mcp-server"
           - "app.kubernetes.io/created-by={{ lab_owner_label }}"
       register: mcp_release_ours
-      failed_when: false
+      no_log: true
 
     - name: Uninstall the MCP Server Helm release, if this lab installed it
       kubernetes.core.helm:
         name: mcp-server
         release_namespace: "{{ ns_mcp_server }}"
         state: absent
-      when: (mcp_release_ours.resources | default([]) | length) > 0
-      ignore_errors: true
+      when:
+        - (mcp_release_ours.resources | default([]) | length) > 0
+        - (mcp_release_ours.resources | length) == (mcp_release_any.resources | length)
 
     - name: Report a Helm release left in place
       ansible.builtin.debug:
@@ -176,7 +152,7 @@
           not installed by this lab and has been left alone.
       when:
         - (mcp_release_any.resources | default([]) | length) > 0
-        - (mcp_release_ours.resources | default([]) | length) == 0
+        - (mcp_release_ours.resources | default([]) | length) != (mcp_release_any.resources | length)
 
     - name: Look up the demo namespaces
       kubernetes.core.k8s_info:
@@ -188,44 +164,7 @@
         - "{{ ns_llm_serving }}"
         - "{{ ns_mcp_server }}"
       register: ns_found
-      ignore_errors: true
 
-    # Owning the namespace is not the same as owning everything in it.
-    # Someone may have deployed into agent-demo after the lab created it,
-    # and deleting the namespace takes their work with it.
-    #
-    # The kinds are discovered from the cluster rather than listed here.
-    # A hand-written list is a promise that nothing outside it matters,
-    # and it was wrong twice: it omitted Role and RoleBinding, then still
-    # omitted PrometheusRule and ServiceMonitor - kinds this very lab
-    # creates. Adding the missing two would only have moved the edge.
-    #
-    # Two things are then subtracted, both measured rather than assumed
-    # (enumerated from a freshly created, empty namespace on this
-    # cluster):
-    #
-    #   - PackageManifest is projected into every namespace by OLM. 629
-    #     of them appear in an empty one. Nobody placed them there.
-    #   - Copied ClusterServiceVersions, identified by the
-    #     `olm.copiedFrom` label OLM puts on them - by provenance, not by
-    #     kind. The kind also covers the original CSV that records an
-    #     operator's installation, and that one is somebody's object. On
-    #     this cluster: 4 originals against 146 copies. Dropping the
-    #     whole kind would have left an operator installed inside a lab
-    #     namespace unprotected, which measuring an empty namespace
-    #     could never have revealed.
-    #   - Event, in both API groups - hence the (\.|$) in the pattern,
-    #     since the core one is just "events". The cluster emits events
-    #     about everything that happens in a namespace, including the
-    #     lab's own pods, and they never carry labels. Counting them as
-    #     foreign makes the namespace undeletable by construction:
-    #     running the lab generates the very evidence that then forbids
-    #     cleaning it up. They are ephemeral too - an hour by default.
-    #   - two ConfigMaps, three ServiceAccounts and two RoleBindings that
-    #     OpenShift creates by name in every namespace.
-    #
-    # Anything else that does not carry the lab's label counts, and any
-    # failure along the way means the namespace is kept.
     - name: List everything in the lab's namespaces that the lab did not create
       ansible.builtin.shell:
         executable: /bin/bash
@@ -236,11 +175,6 @@
                    | paste -sd, -)"
           [ -n "$KINDS" ] || { echo "could not discover namespaced kinds" >&2; exit 1; }
 
-          # Copied CSVs are subtracted by kind *and* marker. Putting
-          # !olm.copiedFrom into the shared selector applied it across
-          # all 124 kinds, so a ConfigMap or Secret that happened to
-          # carry that label would have been ignored too - a label on
-          # another kind does not make something a copied CSV.
           COPIES="$(oc get clusterserviceversions -n "{{ item }}" -l olm.copiedFrom \
                       -o jsonpath='{range .items[*]}ClusterServiceVersion/{.metadata.name}{"\n"}{end}' \
                     2>/dev/null || true)"
@@ -262,10 +196,6 @@
 
     - name: Note which namespaces hold something the lab did not create
       vars:
-        # kind/name pairs OpenShift creates in every namespace, measured
-        # on an empty one. Matched on both, because a ConfigMap called
-        # "default" is somebody's object even though a ServiceAccount of
-        # that name is not.
         system_objects:
           - ConfigMap/kube-root-ca.crt
           - ConfigMap/openshift-service-ca.crt
@@ -329,11 +259,8 @@
         - >-
           (item.resources[0].metadata.labels | default({}))
             ['app.kubernetes.io/created-by'] | default('') == lab_owner_label
-        # Computed just above. Without this the namespace goes regardless
-        # of what it now holds, and the scan is decoration.
         - item.item not in (ns_with_foreign | default([]))
         - item.item not in (ns_uninspectable | default([]))
-      ignore_errors: true
 
     - name: Report namespaces left in place
       ansible.builtin.debug:
@@ -353,13 +280,16 @@
       ansible.builtin.debug:
         msg: >-
           Keycloak namespace '{{ ns_keycloak }}' was kept (operator may be installed there).
-          To remove it: oc delete ns {{ ns_keycloak }}
+          Operator installations are outside this playbook's cleanup scope.
 
-    # Not "all demo resources have been removed" - that is only true when
-    # nothing was left in place, and the tasks above report when it is not.
     - name: Cleanup complete
       ansible.builtin.debug:
         msg: >-
           Cleanup finished. Everything carrying the '{{ lab_owner_label }}'
-          label was removed. Anything reported above as left untouched was
-          already on the cluster and is still there.
+          label that was eligible for cleanup was removed. Preserved objects
+          and namespaces are listed above.
+
+    - name: Fail if namespace contents could not be inspected
+      ansible.builtin.fail:
+        msg: "Cleanup preserved uninspectable namespaces: {{ ns_uninspectable }}. Resolve the API error before retrying."
+      when: (ns_uninspectable | default([]) | length) > 0

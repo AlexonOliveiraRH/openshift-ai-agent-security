@@ -1,20 +1,5 @@
 #!/bin/bash
-# Summit Connect 2026 - Cleanup
-#
-# This is a wrapper. The cleanup policy lives in ansible/cleanup.yml and is
-# not duplicated here.
-#
-# The reason is the policy itself. Removing the demo means deleting
-# namespaces and objects whose names - agent-demo, llm-models, hf-token,
-# target-api-secured - are ordinary enough that another workload on the
-# same cluster may already use them. Deciding what the lab owns requires
-# reading each object's labels and, for the shared cluster monitoring
-# config, its contents. A second implementation of that logic in Bash would
-# be a second thing to keep correct, and the one that drifts is the one
-# that deletes something it should not have.
-#
-# Usage: ./cleanup.sh
-
+# Remove only resources eligible under the Ansible ownership policy.
 set -euo pipefail
 
 YELLOW="\033[93m"
@@ -52,6 +37,6 @@ echo -e "${YELLOW}Press Ctrl+C to cancel, or Enter to continue...${RESET}"
 read -r
 
 cd "$ANSIBLE_DIR"
-ansible-playbook cleanup.yml "$@"
+ansible-playbook cleanup.yml -i inventory/hosts.yml "$@"
 
 echo -e "\n${GREEN}${BOLD}Cleanup complete.${RESET}"

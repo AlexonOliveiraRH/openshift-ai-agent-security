@@ -1,39 +1,5 @@
-# Monitoring Stack for Agent Security Demo
-# All resources below are GA and officially supported by Red Hat.
-#
-# Prerequisites:
-#   - Red Hat build of OpenTelemetry operator installed (GA)
-#   - Cluster Observability Operator (COO) installed (GA)
-#   - OpenShift user workload monitoring enabled:
-#     oc apply -f - <<EOF
-#     apiVersion: v1
-#     kind: ConfigMap
-#     metadata:
-#       name: cluster-monitoring-config
-#       namespace: openshift-monitoring
-#     data:
-#       config.yaml: |
-#         enableUserWorkload: true
-#     EOF
-#
-# Components:
-#   1. OpenTelemetryCollector - receives OTLP metrics from Target API (GA)
-#   2. ServiceMonitor - Prometheus scrapes the OTel Collector (GA)
-#   3. PrometheusRule - alerts for agent scope violations (GA)
-#   4. UIPlugin (Monitoring) - enables Perses dashboards in OCP console (GA)
-#   5. PersesGlobalDatasource - connects Perses to Thanos Querier (GA)
-#   6. PersesDashboard - agent security metrics dashboard (GA)
-#
-# Visualization options in the OpenShift console:
-#   - Observe > Metrics: run PromQL queries (see docs/guide-demo.md)
-#   - Observe > Alerting: see scope violation alerts firing
-#   - Observe > Dashboards (Perses): visual dashboard with panels
-#
-# References:
-#   - https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/html/monitoring/
-#   - https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/html/monitoring/managing-metrics
-#   - https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/html/monitoring/managing-alerts
-#   - https://developers.redhat.com/articles/2026/07/07/manage-observability-red-hat-build-perses
+# Application metrics, alerts, and the console-integrated Perses dashboard.
+# Deploy through the Ansible monitoring role to preserve shared configuration.
 ---
 # OpenTelemetry Collector - receives OTLP metrics from Target API
 # Doc: https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/html/red_hat_build_of_opentelemetry/
@@ -82,14 +48,7 @@ spec:
       app.kubernetes.io/name: otel-collector-collector
       operator.opentelemetry.io/collector-service-type: base
   endpoints:
-    # `port` is the *name* of a port on the selected Service. The
-    # Services this selector matches expose otlp-http:4318 and
-    # prometheus:8889; the name "monitoring" belongs to a different
-    # Service (otel-collector-collector-monitoring:8888), which carries
-    # the collector's own internal telemetry and which this selector
-    # does not match. The result was a ServiceMonitor that matched
-    # Services without the port it asked for - nothing was ever scraped,
-    # and the application counters on 8889 never reached Prometheus.
+    # Application metrics are exposed on the base Service's prometheus port.
     - port: prometheus
       interval: 10s
 ---
@@ -108,7 +67,7 @@ spec:
     - name: agent-security.rules
       rules:
         - alert: AgentScopeViolation
-          expr: increase(agent_scope_violations_total[5m]) > 0
+          expr: increase(agent_scope_violations_total{namespace="agent-demo",service_name="target-api"}[5m]) > 0
           for: 0m
           labels:
             severity: warning
@@ -117,7 +76,7 @@ spec:
             summary: "Agent scope violation detected"
             description: "Agent {{ $labels.client_id }} attempted unauthorized action: {{ $labels.detail }}. Violation count: {{ $value }}."
         - alert: AgentUnauthorizedAccess
-          expr: increase(agent_auth_requests_total{decision="denied"}[5m]) > 0
+          expr: increase(agent_auth_requests_total{namespace="agent-demo",service_name="target-api",decision="denied"}[5m]) > 0
           for: 0m
           labels:
             severity: warning
@@ -126,7 +85,7 @@ spec:
             summary: "Agent authorization denied"
             description: "Agent {{ $labels.client_id }} was denied access to {{ $labels.action }}. The agent's OAuth2 scopes did not include the required permission."
         - alert: AnonymousAgentActivity
-          expr: increase(agent_auth_requests_total{client_id="anonymous"}[5m]) > 0
+          expr: increase(agent_auth_requests_total{namespace="agent-demo",service_name="target-api",client_id="anonymous",decision="authorized"}[5m]) > 0
           for: 0m
           labels:
             severity: critical
@@ -135,7 +94,7 @@ spec:
             summary: "Anonymous agent activity detected"
             description: "An unauthenticated agent performed {{ $labels.action }} without identity. This indicates the API endpoint has no OAuth2 enforcement."
         - alert: HighScopeViolationRate
-          expr: sum(increase(agent_scope_violations_total[15m])) > 5
+          expr: sum(increase(agent_scope_violations_total{namespace="agent-demo",service_name="target-api"}[15m])) > 5
           for: 0m
           labels:
             severity: critical
@@ -175,7 +134,7 @@ spec:
                 plugin:
                   kind: PrometheusTimeSeriesQuery
                   spec:
-                    query: "sum by (decision) (agent_auth_requests_total)"
+                    query: 'sum by (transport, decision, service_instance_id) (agent_auth_requests_total{namespace="agent-demo",service_name="target-api"})'
       scopeViolations:
         kind: Panel
         spec:
@@ -191,13 +150,13 @@ spec:
                 plugin:
                   kind: PrometheusTimeSeriesQuery
                   spec:
-                    query: "sum by (client_id, detail) (agent_scope_violations_total)"
+                    query: 'sum by (transport, client_id, detail, service_instance_id) (agent_scope_violations_total{namespace="agent-demo",service_name="target-api"})'
       totalViolations:
         kind: Panel
         spec:
           display:
-            name: "Total Violations"
-            description: "Total scope violations count"
+            name: "Violations per Instance"
+            description: "Cumulative counters by transport and process; resets and stale series are not merged."
           plugin:
             kind: StatChart
             spec: {}
@@ -207,7 +166,7 @@ spec:
                 plugin:
                   kind: PrometheusTimeSeriesQuery
                   spec:
-                    query: "sum(agent_scope_violations_total)"
+                    query: 'sum by (transport, service_instance_id) (agent_scope_violations_total{namespace="agent-demo",service_name="target-api"})'
       agentActivity:
         kind: Panel
         spec:
@@ -223,7 +182,7 @@ spec:
                 plugin:
                   kind: PrometheusTimeSeriesQuery
                   spec:
-                    query: "sum by (client_id) (agent_auth_requests_total)"
+                    query: 'sum by (transport, client_id, service_instance_id) (agent_auth_requests_total{namespace="agent-demo",service_name="target-api"})'
     layouts:
       - kind: Grid
         spec:

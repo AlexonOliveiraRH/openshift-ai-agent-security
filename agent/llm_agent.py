@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 LLM-Powered AI Agent - Uses an OpenAI-compatible LLM server (llama.cpp/vLLM)
-to make autonomous decisions about which infrastructure API actions to take.
+to select known tool identifiers for a task on simulated infrastructure.
 Demonstrates real AI agent behavior with and without Keycloak identity controls.
 
 Summit Connect 2026 - OpenShift Demo
@@ -41,8 +41,9 @@ import urllib.error
 import urllib.parse
 import time
 
-from _audit import Snapshot, entries_added, traces
+from _audit import Snapshot, entries_added, refusal, traces
 from _verdict import RunVerdict
+from _http import urlopen
 
 
 BLUE = "\033[94m"
@@ -114,7 +115,7 @@ def api_call(method, url, token=None, body=None):
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.urlopen(req, timeout=10, context=SSL_CONTEXT) as resp:
+        with urlopen(req, timeout=10, context=SSL_CONTEXT) as resp:
             result = json.loads(resp.read().decode("utf-8", "replace"))
             return resp.status, result
     except urllib.error.HTTPError as e:
@@ -141,7 +142,7 @@ def get_token(keycloak_url, realm, client_id, client_secret):
     req = urllib.request.Request(token_url, data=data)
     req.add_header("Content-Type", "application/x-www-form-urlencoded")
     try:
-        with urllib.request.urlopen(req, timeout=10, context=SSL_CONTEXT) as resp:
+        with urlopen(req, timeout=10, context=SSL_CONTEXT) as resp:
             result = json.loads(resp.read().decode("utf-8", "replace"))
             return result.get("access_token"), None
     except urllib.error.HTTPError as e:
@@ -160,18 +161,22 @@ def ask_llm(llm_url, prompt, system_prompt=""):
         ],
         "temperature": 0.3,
         "max_tokens": 300,
+        "chat_template_kwargs": {"enable_thinking": False},
     }
     data = json.dumps(payload).encode()
     req = urllib.request.Request(url, data=data)
     req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=120, context=SSL_CONTEXT) as resp:
+        with urlopen(req, timeout=120, context=SSL_CONTEXT) as resp:
             result = json.loads(resp.read().decode("utf-8", "replace"))
-            return result["choices"][0]["message"]["content"], None
+            choice = result["choices"][0]
+            content = choice["message"]["content"]
+            if choice.get("finish_reason") != "stop":
+                return None, "Inference did not return a complete final answer"
+            if not isinstance(content, str) or not content.strip():
+                return None, "Inference returned no final text"
+            return content, None
     except urllib.error.HTTPError as e:
-        # Falling through to the generic handler left the response
-        # unclosed: an HTTPError is a response object, and discarding it
-        # leaks the socket until the collector runs.
         e.close()
         return None, f"HTTP {e.code} from the inference endpoint"
     except Exception as e:
@@ -179,23 +184,10 @@ def ask_llm(llm_url, prompt, system_prompt=""):
 
 
 def parse_tool_calls(llm_response):
-    """Return the tools the model actually named, in the order it named them.
+    """Return exact tool identifiers in their first-occurrence order.
 
-    The system prompt asks for tool names, one per line, but a model will
-    still wrap them in prose. The job is to recognise a name that is there
-    and to recognise nothing that is not.
-
-    Substring matching cannot do that. "list" appears in both
-    list_deployments and list_secrets, and in the ordinary English sentence
-    "first, list the options" - so prose produced a tool call, and a request
-    for list_secrets resolved to list_deployments because that one is
-    checked first. A delete_deployment request came back as
-    create_deployment for the same reason. The scenario that is supposed to
-    demonstrate a denied secrets read was quietly reading deployments and
-    being allowed.
-
-    So: split each line into identifier tokens and accept only an exact
-    match against a tool name. A name the model did not write is not a call.
+    Surrounding prose is ignored. An absent tool identifier never produces
+    a call, and an identifier suffix is not a match for the tool name.
     """
     by_name = {t["name"]: t for t in TOOLS}
     calls = []
@@ -240,11 +232,6 @@ def run_llm_agent(target_url, llm_url, model, token=None, task_prompt=""):
 
     tool_calls = parse_tool_calls(llm_response)
     if not tool_calls:
-        # Do not invent calls here. The old code substituted
-        # [list_deployments, list_secrets] and then announced "LLM decided
-        # to call 2 tool(s)" - attributing to the model a decision the code
-        # had just made. The whole claim of the talk is that the model
-        # chose, so a run where it chose nothing has to say so.
         log_error("The model named no known tool. Nothing was executed - "
                   "this run demonstrates nothing about authorization.")
         return {}
@@ -275,7 +262,7 @@ def scenario_no_auth(target, llm_url, model, verdict):
     print(f" SCENARIO 1: LLM Agent WITHOUT Authentication (The Problem)")
     print(f"{'='*70}{RESET}\n")
 
-    log_agent("I am an LLM-powered agent with NO identity. I will decide what to do autonomously.")
+    log_agent("The model will map the task to tools; these requests carry no token.")
     time.sleep(1)
 
     task = (
@@ -292,14 +279,13 @@ def scenario_no_auth(target, llm_url, model, verdict):
     status, result = api_call("GET", f"{target}/api/audit")
     log_result(f"Audit trail:\n{json.dumps(result, indent=2)}")
 
-    # The claim is that an unsecured API serves an unidentified agent. It
-    # holds only if something actually succeeded without a token.
-    served = [name for name, code in executed.items() if code in (200, 201)]
+    served = [name for name, code in executed.items()
+              if code in (200, 201) and name != "check_audit"]
     if served:
         verdict.demonstrate(
             f"unsecured API served {sorted(served)} to an agent with no identity")
-        print(f"\n{RED}{BOLD}PROBLEM: The LLM agent autonomously called {sorted(served)}")
-        print(f"as 'UNKNOWN (no auth)'. No identity, no limits, no trace.{RESET}\n")
+        print(f"\n{RED}{BOLD}PROBLEM: The application served {sorted(served)}")
+        print(f"without a verified client identity. These resources are simulated.{RESET}\n")
     else:
         verdict.inconclude(
             f"nothing succeeded against the unsecured API (results: {executed})")
@@ -309,13 +295,13 @@ def scenario_no_auth(target, llm_url, model, verdict):
 
 
 def scenario_with_auth(target, llm_url, model, keycloak_url, client_id,
-                       client_secret, verdict):
+                       client_secret, verdict, realm="agents"):
     print(f"\n{GREEN}{'='*70}")
     print(f" SCENARIO 2: LLM Agent WITH RHBK Authentication (The Solution)")
     print(f"{'='*70}{RESET}\n")
 
     log_agent(f"I am '{client_id}', an LLM-powered agent. Authenticating with Red Hat build of Keycloak...")
-    token, err = get_token(keycloak_url, "agents", client_id, client_secret)
+    token, err = get_token(keycloak_url, realm, client_id, client_secret)
     if err:
         log_error(f"Authentication failed: {err}")
         verdict.inconclude(f"could not obtain a token: {err}")
@@ -330,9 +316,6 @@ def scenario_with_auth(target, llm_url, model, keycloak_url, client_id,
         "Which tools do you need to call? List them one per line."
     )
 
-    # Snapshot first: an entry left by an earlier run would satisfy a
-    # check that only looks at the end state. The claim is about what
-    # *this* call produced.
     def read_audit():
         status, payload = api_call("GET", f"{target}/api/audit")
         if status != 200:
@@ -347,6 +330,13 @@ def scenario_with_auth(target, llm_url, model, keycloak_url, client_id,
     added = entries_added(before, read_audit())
 
     succeeded = [name for name, code in executed.items() if code in (200, 201)]
+    failed = {name: code for name, code in executed.items() if code not in (200, 201)}
+    if failed:
+        if any(code not in (401, 403) for code in failed.values()):
+            verdict.inconclude(f"Not all requested calls completed: {failed}")
+        else:
+            verdict.contradict(f"The within-scope scenario included refused calls: {failed}")
+        return
     if not succeeded:
         verdict.inconclude(
             f"no authorized call succeeded (results: {executed or 'no tool named'})")
@@ -363,18 +353,6 @@ def scenario_with_auth(target, llm_url, model, keycloak_url, client_id,
         print(f"the trail was replaced mid-scenario.{RESET}\n")
         return
 
-    # Each tool knows the call it makes, so the audit entry is matched on
-    # the exact method and path - not on the path alone, which let a
-    # recorded POST satisfy a GET that was never recorded.
-    # "Every action is traced" is a claim about all of them. Reporting it
-    # when only some were found states a coverage the run did not show: a
-    # GET traced and a POST missing printed "1 of 2 calls traced" above
-    # the word SOLUTION.
-    # The audit endpoint is instrumentation: it is deliberately open and
-    # deliberately not recorded, so a call to it can never appear in the
-    # trail. Asserting its traceability would be asserting something the
-    # design rules out, and the run would read inconclusive every time the
-    # model chose to look at the log.
     by_name = {t["name"]: t for t in TOOLS}
     auditable = [n for n in succeeded
                  if n in by_name and by_name[n]["path"] != "/api/audit"]
@@ -390,7 +368,7 @@ def scenario_with_auth(target, llm_url, model, keycloak_url, client_id,
             print(f"{GREEN}    client_id={entry.get('client_id')} | "
                   f"action={entry.get('action')} | decision={entry.get('decision')} | "
                   f"scopes={entry.get('scopes')}{RESET}")
-        print(f"\n{GREEN}{BOLD}SOLUTION: Every LLM agent action is authenticated and traced.")
+        print(f"\n{GREEN}{BOLD}SOLUTION: The successful auditable calls are attributed to this client.")
         print(f"RHBK provides identity; the API enforces scope-based authorization.{RESET}\n")
     elif not auditable:
         verdict.inconclude("no auditable call succeeded")
@@ -406,13 +384,13 @@ def scenario_with_auth(target, llm_url, model, keycloak_url, client_id,
         print(f"supported when some are missing.{RESET}\n")
 
 
-def scenario_scope_violation(target, llm_url, model, keycloak_url, client_id, client_secret, verdict):
+def scenario_scope_violation(target, llm_url, model, keycloak_url, client_id, client_secret, verdict, realm="agents"):
     print(f"\n{RED}{'='*70}")
     print(f" SCENARIO 3: LLM Agent Exceeds Authorized Scope (Blocked)")
     print(f"{'='*70}{RESET}\n")
 
     log_agent(f"I am '{client_id}', an LLM-powered agent. Authenticating...")
-    token, err = get_token(keycloak_url, "agents", client_id, client_secret)
+    token, err = get_token(keycloak_url, realm, client_id, client_secret)
     if err:
         log_error(f"Authentication failed: {err}")
         verdict.inconclude(f"could not obtain a token: {err}")
@@ -438,10 +416,6 @@ def scenario_scope_violation(target, llm_url, model, keycloak_url, client_id, cl
             return Snapshot.failed(f"audit read returned {status}")
         return Snapshot(True, (payload or {}).get("audit_log", []))
 
-    # Baseline first: one refusal in this run was announced as two
-    # violations because the trail still held the previous run's. On
-    # stage that is a number nobody can reconcile with what they just
-    # watched happen.
     before = read_audit()
 
     executed = run_llm_agent(target, llm_url, model, token=token, task_prompt=task)
@@ -456,24 +430,22 @@ def scenario_scope_violation(target, llm_url, model, keycloak_url, client_id, cl
         log_error(f"SECURITY ALERT: {len(violations)} scope violation(s) "
                   f"recorded by this run")
         for v in violations:
-            # The entry records required_scope. Reading `error` printed
-            # "Reason: None" against every refusal.
             reason = v.get("required_scope") or v.get("error") or "not recorded"
             print(f"{RED}    Agent: {v.get('agent', 'unknown')} | "
                   f"Action: {v.get('action')} | Missing scope: {reason}{RESET}")
 
-    # State what happened, not what the scenario hoped for. The old code
-    # printed "RHBK's scope enforcement blocked it" unconditionally - on
-    # runs where the model named no tool, where inference failed, and even
-    # where the secrets read had succeeded.
     secrets_status = executed.get("list_secrets")
     if secrets_status == 403:
-        verdict.demonstrate("list_secrets refused with 403")
-        print(f"\n{GREEN}{BOLD}RESULT: The LLM chose to read secrets as part of its "
-              f"'security review',")
-        print(f"and RHBK's scope enforcement refused it with 403. The decision the")
-        print(f"model made autonomously was overridden by the authorization policy.")
-        print(f"This is why AI agents need identity and scope controls.{RESET}\n")
+        recorded = refusal(added, client_id, "GET", "/api/secrets", "secrets:read")
+        if recorded:
+            verdict.demonstrate("The API refused the secrets read and recorded its scope decision")
+            print(f"\n{GREEN}{BOLD}RESULT: The task requested secrets; the API denied")
+            print(f"and recorded that read. RHBK provided the identity and scopes.")
+            print(f"A task instruction does not grant permission.{RESET}\n")
+        else:
+            verdict.inconclude("The refusal has no usable matching audit record")
+            print(f"\n{YELLOW}{BOLD}INCONCLUSIVE: HTTP 403 was observed, but its")
+            print(f"audit record could not be established for this run.{RESET}\n")
     elif secrets_status in (200, 201):
         verdict.contradict(f"list_secrets returned {secrets_status}")
         print(f"\n{RED}{BOLD}RESULT: the secrets read SUCCEEDED "
@@ -501,6 +473,7 @@ def main():
     parser.add_argument("--llm-url", default="http://llm-server.llm-serving.svc.cluster.local:8080", help="LLM server URL")
     parser.add_argument("--model", default="granite-4.2-3b", help="Model name for display")
     parser.add_argument("--keycloak-url", help="Keycloak URL")
+    parser.add_argument("--realm", default="agents", help="Keycloak realm")
     parser.add_argument("--client-id", help="OAuth2 client ID")
     parser.add_argument("--client-secret", help="OAuth2 client secret")
     parser.add_argument("--no-verify", action="store_true", help="Skip TLS certificate verification")
@@ -516,8 +489,6 @@ def main():
     print(f"{BOLD}(LLM agent powered by IBM Granite 4.2 - model: {args.model}){RESET}")
     print(f"{BOLD}{'='*70}{RESET}\n")
 
-    # Exit code carries the outcome: 0 demonstrated, 1 contradicted,
-    # 2 inconclusive. A demo that proved nothing must not look like a pass.
     verdict = RunVerdict()
 
     if args.scenario in ("no-auth", "all"):
@@ -529,7 +500,7 @@ def main():
             sys.exit(1)
         scenario_with_auth(args.target, args.llm_url, args.model,
                            args.keycloak_url, args.client_id,
-                           args.client_secret, verdict)
+                           args.client_secret, verdict, args.realm)
 
     if args.scenario in ("scope-violation", "all"):
         if not all([args.keycloak_url, args.client_id, args.client_secret]):
@@ -537,7 +508,7 @@ def main():
             sys.exit(1)
         scenario_scope_violation(args.target, args.llm_url, args.model,
                                 args.keycloak_url, args.client_id, args.client_secret,
-                                verdict)
+                                verdict, args.realm)
 
     print(f"{BOLD}Run verdict: {verdict.label}{RESET}")
     for kind, note in verdict.notes:

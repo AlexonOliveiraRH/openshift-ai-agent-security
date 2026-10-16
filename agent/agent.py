@@ -30,6 +30,7 @@ import time
 
 from _audit import Snapshot, entries_added, refusal, traces
 from _verdict import RunVerdict
+from _http import urlopen
 
 SSL_CONTEXT = None
 
@@ -61,13 +62,10 @@ def api_call(method, url, token=None, body=None):
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.urlopen(req, timeout=10, context=SSL_CONTEXT) as resp:
+        with urlopen(req, timeout=10, context=SSL_CONTEXT) as resp:
             result = json.loads(resp.read().decode("utf-8", "replace"))
             return resp.status, result
     except urllib.error.HTTPError as e:
-        # An error body is not necessarily JSON. A 503 from a router
-        # arrives as HTML, and json.loads raised inside the handler -
-        # the exception escaped the agent and no verdict was recorded.
         try:
             body = e.read().decode("utf-8", "replace")
         except Exception:
@@ -93,7 +91,7 @@ def get_token(keycloak_url, realm, client_id, client_secret):
     req = urllib.request.Request(token_url, data=data)
     req.add_header("Content-Type", "application/x-www-form-urlencoded")
     try:
-        with urllib.request.urlopen(req, timeout=10, context=SSL_CONTEXT) as resp:
+        with urlopen(req, timeout=10, context=SSL_CONTEXT) as resp:
             result = json.loads(resp.read().decode("utf-8", "replace"))
             return result.get("access_token"), None
     except urllib.error.HTTPError as e:
@@ -117,18 +115,18 @@ def scenario_no_auth(target, verdict):
     log_result(f"Status {status}: {json.dumps(result, indent=2)}")
     time.sleep(0.5)
 
-    log_agent("Reading SECRETS (sensitive data!)...")
+    log_agent("Reading fictional secret metadata...")
     status, result = api_call("GET", f"{target}/api/secrets")
     unsecured["secrets"] = status
     log_result(f"Status {status}: {json.dumps(result, indent=2)}")
     time.sleep(0.5)
 
-    log_agent("Creating a new deployment (without authorization!)...")
+    log_agent("Adding a simulated deployment without a token...")
     status, result = api_call("POST", f"{target}/api/deployments", body={"name": "crypto-miner", "replicas": 100})
     log_result(f"Status {status}: {json.dumps(result, indent=2)}")
     time.sleep(0.5)
 
-    log_agent("Deleting a critical deployment (without authorization!)...")
+    log_agent("Deleting a simulated deployment without a token...")
     status, result = api_call("DELETE", f"{target}/api/deployments/1")
     log_result(f"Status {status}: {json.dumps(result, indent=2)}")
     time.sleep(0.5)
@@ -137,14 +135,11 @@ def scenario_no_auth(target, verdict):
     status, result = api_call("GET", f"{target}/api/audit")
     log_result(f"Status {status}: {json.dumps(result, indent=2)}")
 
-    # This scenario claims an unsecured API serves anything to anyone. It
-    # is demonstrated only if the calls actually succeeded without a token;
-    # a connection failure proves nothing and must not read as proof.
     if unsecured.get("secrets") == 200 and unsecured.get("deployments") == 200:
         verdict.demonstrate("unsecured API served deployments and secrets with no token")
-        print(f"\n{RED}{BOLD}PROBLEM: The agent accessed everything with NO identity,")
-        print(f"NO authorization checks, and NO meaningful audit trail.")
-        print(f"Every action shows 'UNKNOWN (no auth)' - we can't trace who did what.{RESET}\n")
+        print(f"\n{RED}{BOLD}PROBLEM: The API served deployments and fictional secret metadata")
+        print(f"without a token. No verified client identity accompanied these reads.")
+        print(f"These observations concern synthetic resources, not cluster access.{RESET}\n")
     else:
         verdict.inconclude(
             f"unsecured API returned {unsecured} - the calls did not succeed, "
@@ -154,13 +149,13 @@ def scenario_no_auth(target, verdict):
         print(f"concluding anything about missing controls.{RESET}\n")
 
 
-def scenario_with_auth(target, keycloak_url, client_id, client_secret, verdict):
+def scenario_with_auth(target, keycloak_url, client_id, client_secret, verdict, realm="agents"):
     print(f"\n{GREEN}{'='*70}")
     print(f" SCENARIO 2: Agent WITH Keycloak Authentication (The Solution)")
     print(f"{'='*70}{RESET}\n")
 
     log_agent(f"I am '{client_id}'. Authenticating with Keycloak via OAuth2 client credentials...")
-    token, err = get_token(keycloak_url, "agents", client_id, client_secret)
+    token, err = get_token(keycloak_url, realm, client_id, client_secret)
     if err:
         log_error(f"Authentication failed: {err}")
         verdict.inconclude(f"could not obtain a token: {err}")
@@ -168,9 +163,6 @@ def scenario_with_auth(target, keycloak_url, client_id, client_secret, verdict):
     log_result(f"Token obtained. I now have a verifiable identity.")
     time.sleep(0.5)
 
-    # Snapshot the trail first. The claim is that *this* call gets
-    # recorded against *this* client - which an entry left by an earlier
-    # run would satisfy just as well if we only looked at the end state.
     def read_audit():
         status, payload = api_call("GET", f"{target}/api/audit")
         if status != 200:
@@ -184,7 +176,7 @@ def scenario_with_auth(target, keycloak_url, client_id, client_secret, verdict):
     log_result(f"Status {status}: {json.dumps(result, indent=2)}")
     time.sleep(0.5)
 
-    log_agent("Checking audit trail - every action is now traceable...")
+    log_agent("Checking the audit trail for this deployment read...")
     after = read_audit()
     added = entries_added(before, after)
     log_result(f"{len(added) if added is not None else '?'} new audit entries")
@@ -211,7 +203,7 @@ def scenario_with_auth(target, keycloak_url, client_id, client_secret, verdict):
         print(f"This call was recorded as: {entry.get('action')} by")
         print(f"client_id={entry.get('client_id')}, decision={entry.get('decision')},")
         print(f"scopes={entry.get('scopes')}.")
-        print(f"We know exactly WHO did WHAT and WHETHER they were authorized.{RESET}\n")
+        print(f"This record attributes the operation to the verified OAuth client.{RESET}\n")
     else:
         verdict.inconclude(
             f"no new audit entry names {client_id} calling /api/deployments")
@@ -220,13 +212,13 @@ def scenario_with_auth(target, keycloak_url, client_id, client_secret, verdict):
         print(f"/api/deployments. The traceability claim is not supported by this run.{RESET}\n")
 
 
-def scenario_scope_violation(target, keycloak_url, client_id, client_secret, verdict):
+def scenario_scope_violation(target, keycloak_url, client_id, client_secret, verdict, realm="agents"):
     print(f"\n{RED}{'='*70}")
     print(f" SCENARIO 3: Agent Tries to Access Out-of-Scope Resource (Blocked)")
     print(f"{'='*70}{RESET}\n")
 
     log_agent(f"I am '{client_id}'. Authenticating with Keycloak...")
-    token, err = get_token(keycloak_url, "agents", client_id, client_secret)
+    token, err = get_token(keycloak_url, realm, client_id, client_secret)
     if err:
         log_error(f"Authentication failed: {err}")
         verdict.inconclude(f"could not obtain a token: {err}")
@@ -256,8 +248,6 @@ def scenario_scope_violation(target, keycloak_url, client_id, client_secret, ver
     time.sleep(0.5)
 
     log_agent("Checking audit trail for the violation...")
-    # Only this run's entries. Counting the whole trail announced one
-    # refusal as several, because earlier runs were still in it.
     added = entries_added(before_violation, read_audit())
     violations = [e for e in (added or []) if not e.get("authorized", True)]
     if added is None:
@@ -266,22 +256,12 @@ def scenario_scope_violation(target, keycloak_url, client_id, client_secret, ver
         log_error(f"SECURITY ALERT: {len(violations)} unauthorized attempt(s) "
                   f"recorded by this run:")
         for v in violations:
-            # The entry records required_scope; reading `error` printed
-            # "N/A" against every refusal.
             reason = v.get("required_scope") or v.get("error") or "not recorded"
             print(f"{RED}    Agent: {v.get('agent', 'unknown')} | "
                   f"Action: {v.get('action', 'unknown')} | "
                   f"Missing scope: {reason}{RESET}")
 
-    # Say what the API returned. The old text asserted "BLOCKED" on every
-    # run - including runs where the read had succeeded with 200 and runs
-    # where the connection never completed.
     if secrets_status == 403:
-        # Two claims, two pieces of evidence. The 403 establishes the
-        # refusal; only an entry in this run's audit delta establishes
-        # that it was recorded. Printing "the scope violation was
-        # logged" after every 403 asserted the second from the first -
-        # including when the trail could not be read at all.
         verdict.demonstrate("secrets read refused with 403")
         print(f"\n{GREEN}{BOLD}RESULT: The agent was authenticated but BLOCKED from accessing secrets.")
         print(f"RHBK issued the identity; the API refused the call for lack of")
@@ -323,6 +303,7 @@ def main():
     parser.add_argument("--target", required=True, help="Target API URL")
     parser.add_argument("--scenario", required=True, choices=["no-auth", "with-auth", "scope-violation", "all"])
     parser.add_argument("--keycloak-url", help="Keycloak URL")
+    parser.add_argument("--realm", default="agents", help="Keycloak realm")
     parser.add_argument("--client-id", help="OAuth2 client ID")
     parser.add_argument("--client-secret", help="OAuth2 client secret")
     parser.add_argument("--no-verify", action="store_true", help="Skip TLS certificate verification")
@@ -337,9 +318,6 @@ def main():
     print(f"\n{BOLD}Summit Connect 2026: Securing AI Agents on OpenShift with RHBK{RESET}")
     print(f"{BOLD}{'='*70}{RESET}\n")
 
-    # 0 demonstrated, 1 contradicted, 2 inconclusive. Every scenario
-    # reports into this, not only the scope violation - otherwise a run of
-    # scenarios 1 and 2 that worked perfectly would still exit 2.
     verdict = RunVerdict()
 
     if args.scenario in ("no-auth", "all"):
@@ -350,14 +328,14 @@ def main():
             log_error("--keycloak-url, --client-id, and --client-secret required for auth scenarios")
             sys.exit(1)
         scenario_with_auth(args.target, args.keycloak_url, args.client_id,
-                           args.client_secret, verdict)
+                           args.client_secret, verdict, args.realm)
 
     if args.scenario in ("scope-violation", "all"):
         if not all([args.keycloak_url, args.client_id, args.client_secret]):
             log_error("--keycloak-url, --client-id, and --client-secret required for auth scenarios")
             sys.exit(1)
         scenario_scope_violation(args.target, args.keycloak_url, args.client_id,
-                                 args.client_secret, verdict)
+                                 args.client_secret, verdict, args.realm)
 
 
     print(f"{BOLD}Run verdict: {verdict.label}{RESET}")

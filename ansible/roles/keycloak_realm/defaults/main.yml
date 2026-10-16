@@ -4,6 +4,7 @@ keycloak_client_scopes:
   - "deployments:write"
   - "secrets:read"
   - "secrets:write"
+  - "audit:read"
 
 keycloak_clients:
   - client_id: target-api
@@ -20,6 +21,7 @@ keycloak_clients:
     scopes:
       - "deployments:read"
       - "deployments:write"
+      - "audit:read"
   - client_id: admin-agent
     name: "Admin Agent"
     description: "AI agent with full administrative access"
@@ -30,6 +32,7 @@ keycloak_clients:
       - "deployments:write"
       - "secrets:read"
       - "secrets:write"
+      - "audit:read"
 
 audience_mapper_client_id: "target-api"
 
@@ -39,5 +42,12 @@ keycloak_audience_mapper:
     protocolMapper: oidc-audience-mapper
     config:
       included.client.audience: "{{ audience_mapper_client_id }}"
+      id.token.claim: "false"
+      access.token.claim: "true"
+  - name: "mcp-audience"
+    protocol: openid-connect
+    protocolMapper: oidc-audience-mapper
+    config:
+      included.custom.audience: "{{ mcp_audience }}"
       id.token.claim: "false"
       access.token.claim: "true"

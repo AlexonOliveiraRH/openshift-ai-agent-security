@@ -1,6 +1,9 @@
 ---
-- name: Create agents realm
-  middleware_automation.keycloak.keycloak_realm:
+- name: Check desired realm configuration
+  no_log: true
+  check_mode: true
+  register: keycloak_realm_plan
+  middleware_automation.keycloak.keycloak_realm: &realm_settings
     auth_keycloak_url: "{{ keycloak_url }}"
     auth_realm: master
     auth_username: "{{ keycloak_admin_user }}"
@@ -11,7 +14,13 @@
     display_name: "AI Agents Realm"
     state: present
 
+- name: Create agents realm
+  no_log: true
+  middleware_automation.keycloak.keycloak_realm: *realm_settings
+  when: keycloak_realm_plan.changed
+
 - name: Create client scopes
+  no_log: true
   middleware_automation.keycloak.keycloak_client_scope:
     auth_keycloak_url: "{{ keycloak_url }}"
     auth_realm: master
@@ -29,6 +38,7 @@
   loop: "{{ keycloak_client_scopes }}"
 
 - name: Create Keycloak clients
+  no_log: true
   middleware_automation.keycloak.keycloak_client:
     auth_keycloak_url: "{{ keycloak_url }}"
     auth_realm: master
