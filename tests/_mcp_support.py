@@ -51,6 +51,8 @@ def running_api(secured=True):
             if token:
                 h['Authorization'] = f'Bearer {token}'
             h.update(headers or {})
+            # A None value explicitly omits a default header for protocol tests.
+            h = {name: value for name, value in h.items() if value is not None}
             conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=3)
             try:
                 conn.request(method, path, body=body, headers=h)

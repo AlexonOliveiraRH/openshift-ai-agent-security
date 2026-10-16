@@ -84,12 +84,14 @@ A protected REST request without valid identity receives 401. Missing operation 
 
 The server implements JSON-RPC over Streamable HTTP at `/mcp`, protocol version `2025-06-18`:
 
-- `initialize` negotiates the supported profile.
+- `initialize` responds with `2025-06-18`, including when the client proposes a different version. The client must decide whether it supports that response before proceeding. A missing, empty, or non-string `protocolVersion` is invalid.
 - `notifications/initialized` returns HTTP 202 with an empty body.
 - `tools/list` advertises three read-only tools.
 - `tools/call` validates the tool and arguments before dispatch.
 - `ping` returns an empty result.
 - GET and DELETE on `/mcp` return 405 after applicable origin/identity checks; there is no persistent server-initiated SSE stream or server session state.
+
+After initialization, clients send `MCP-Protocol-Version: 2025-06-18` on subsequent requests. If the header is absent, this stateless server uses the specification's compatibility default, `2025-03-26`. That older profile is not implemented here, so the request receives HTTP 400 without executing a tool. An explicitly unsupported version header also receives 400. Offering a supported version during initialization does not add support for other protocol versions or grant any tool permissions.
 
 | Tool | Scope | Result |
 |---|---|---|
@@ -99,7 +101,7 @@ The server implements JSON-RPC over Streamable HTTP at `/mcp`, protocol version 
 
 All tool schemas accept an empty object and reject additional arguments. Tool visibility is not authorization: `list_secrets` remains discoverable even when the client's token does not permit it.
 
-The server enforces a 64 KiB request limit and a 10-second body-read timeout. It rejects malformed JSON-RPC, unsupported versions, unknown tools, unexpected arguments, and disallowed Origin headers. An absent Origin is accepted for CLI use; the empty allowlist rejects every supplied Origin. Configure only trusted origins when integrating a browser client.
+The server enforces a 64 KiB request limit and a 10-second body-read timeout. It rejects malformed JSON-RPC, unsupported protocol headers, unknown tools, unexpected arguments, and disallowed Origin headers. An absent Origin is accepted for CLI use; the empty allowlist rejects every supplied Origin. Configure only trusted origins when integrating a browser client.
 
 The protected resource metadata endpoint is `/.well-known/oauth-protected-resource/mcp`. Its resource URL and authorization server come from configuration. A 401 challenge points clients to that metadata. The bundled agent uses preconfigured machine credentials; this is not a demonstration of dynamic client registration, browser consent, or delegated user authorization.
 

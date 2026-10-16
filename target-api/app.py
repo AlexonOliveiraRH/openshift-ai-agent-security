@@ -222,27 +222,32 @@ class APIHandler(BaseHTTPRequestHandler):
         if not isinstance(method, str) or not isinstance(params, dict):
             self._rpc_error(-32600, "Invalid method or params", status=400)
             return
+        if "id" in message and type(request_id) not in (str, int):
+            self._rpc_error(-32600, "Request ID must be a string or integer", status=400)
+            return
+        # This stateless server cannot recover a negotiated version from a session.
+        effective_version = version if version is not None else "2025-03-26"
+        if method != "initialize" and effective_version != MCP_VERSION:
+            self._rpc_error(-32600, "Unsupported MCP protocol version: " + effective_version,
+                            request_id, 400)
+            return
         if "id" not in message:
             if method == "notifications/initialized" and not params and version == MCP_VERSION:
                 self._send_json(202, None)
             else:
                 self._rpc_error(-32600, "Unsupported notification", status=400)
             return
-        if type(request_id) not in (str, int):
-            self._rpc_error(-32600, "Request ID must be a string or integer", status=400)
-            return
         if method == "initialize":
             if not isinstance(params.get("clientInfo"), dict) or not isinstance(params.get("capabilities"), dict):
                 self._rpc_error(-32602, "clientInfo and capabilities are required", request_id)
                 return
-            if params.get("protocolVersion") != MCP_VERSION:
-                self._rpc_error(-32602, "Unsupported MCP protocol version", request_id, 400)
+            requested_version = params.get("protocolVersion")
+            if not isinstance(requested_version, str) or not requested_version.strip():
+                self._rpc_error(-32602, "protocolVersion must be a nonempty string", request_id, 400)
                 return
+            # Offer our supported version; the client decides whether it can proceed.
             result = {"protocolVersion": MCP_VERSION, "capabilities": {"tools": {"listChanged": False}},
                       "serverInfo": {"name": "agent-security-demo", "version": "1.0.0"}}
-        elif version != MCP_VERSION:
-            self._rpc_error(-32600, "MCP-Protocol-Version header is required", request_id, 400)
-            return
         elif method == "ping":
             result = {}
         elif method == "tools/list":

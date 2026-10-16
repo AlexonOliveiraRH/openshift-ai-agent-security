@@ -47,7 +47,7 @@ oc logs deployment/target-api-secured -n agent-demo --tail=80
 - HTTP 401: missing/inactive token or wrong MCP audience. Check the realm, client credentials, and audience mapper.
 - HTTP 503 from the application's authentication path: introspection is unavailable; this is not a scope denial.
 - HTTP 403 before tool dispatch: inspect the Origin header and configured allowlist.
-- HTTP 400/413: unsupported version, malformed protocol input, or oversized request.
+- HTTP 400/413: unsupported version header, malformed protocol input, or oversized request. During `initialize`, propose a nonempty string version and inspect the server's `result.protocolVersion`; it offers `2025-06-18` even if you requested another version. If your client supports it, send `notifications/initialized` and use `MCP-Protocol-Version: 2025-06-18` on subsequent requests. Without that header, the stateless server assumes `2025-03-26`, which this example does not implement, and returns 400.
 - Missing expected tools: confirm the URL is the demo application's `/mcp`, not a Kubernetes management server.
 
 Supported tools are `list_deployments`, `list_secrets`, and `get_audit_log`. `tools/list` exposes names; it does not grant execution permission.
