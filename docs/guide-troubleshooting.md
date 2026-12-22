@@ -92,12 +92,13 @@ Check `transport`, `client_id`, action, namespace, and `service_instance_id` bef
 ## Perses dashboard missing
 
 ```bash
+oc get pods -A -l app.kubernetes.io/name=perses,app.kubernetes.io/managed-by=perses-operator
 oc get uiplugin monitoring -o yaml
 oc get persesglobaldatasource thanos-querier-global-datasource -o yaml
 oc get persesdashboard agent-security -n agent-demo -o yaml
 ```
 
-Use **Observe > Dashboards (Perses)** and project **agent-demo**. The UIPlugin must be type `Monitoring` with `monitoring.perses.enabled: true`. Dashboard fields belong under `spec.config`. Check availability conditions, user permissions, datasource resolution, and the COO documentation for your version.
+The Perses server runs in the namespace where COO was installed, which is not always `openshift-operators`. Use **Observe > Dashboards (Perses)** and project **agent-demo**. The UIPlugin must be type `Monitoring` with `monitoring.perses.enabled: true`. Dashboard fields belong under `spec.config`. Check availability conditions, user permissions, datasource resolution, and the COO documentation for your version.
 
 The lab preserves existing shared objects. If an administrator-managed plugin or datasource is incompatible, coordinate its configuration with the owner. Do not install an upstream standalone Perses server as a substitute for the console integration.
 

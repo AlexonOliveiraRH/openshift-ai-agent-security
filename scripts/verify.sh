@@ -41,7 +41,9 @@ check "llm-serving namespace" "oc get ns llm-serving"
 # Require the Ready condition, which is what a caller actually depends on.
 pods_ready() {
   local ns="$1" sel="$2"
-  local args=(-n "$ns" --field-selector=status.phase=Running)
+  local args=(--field-selector=status.phase=Running)
+  # An empty namespace searches all of them.
+  if [ -n "$ns" ]; then args+=(-n "$ns"); else args+=(-A); fi
   [ -n "$sel" ] && args+=(-l "$sel")
   oc get pods "${args[@]}" \
     -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' \
@@ -79,7 +81,8 @@ check "OTel Collector pod" "pods_ready agent-demo app.kubernetes.io/name=otel-co
 check "ServiceMonitor exists" "oc get servicemonitor otel-collector-monitor -n agent-demo -o name"
 check "PrometheusRule exists" "oc get prometheusrule agent-security-alerts -n agent-demo -o name"
 check "UIPlugin monitoring" "oc get uiplugin monitoring -o jsonpath='{.status.conditions[?(@.type==\"Available\")].status}' | grep -q True"
-check "Perses server" "pods_ready openshift-operators app.kubernetes.io/name=perses"
+# COO runs Perses in its own install namespace; do not assume one.
+check "Perses server" "pods_ready '' app.kubernetes.io/name=perses,app.kubernetes.io/managed-by=perses-operator"
 check "PersesGlobalDatasource" "oc get persesglobaldatasource thanos-querier-global-datasource -o jsonpath='{.status.conditions[?(@.type==\"Available\")].status}' | grep -q True"
 check "PersesDashboard available" "oc get persesdashboard agent-security -n agent-demo -o jsonpath='{.status.conditions[?(@.type==\"Available\")].status}' | grep -q True"
 

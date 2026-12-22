@@ -43,7 +43,7 @@ The application, agents, community inference runtime, model quantization, and au
 - The RHBK Operator installed for the `keycloak` namespace, plus Red Hat build of OpenTelemetry and COO. Operator installation and removal remain administrator-managed.
 - A storage class for the 5 Gi model PVC and enough schedulable CPU/memory for the manifests. The LLM requests 4 Gi memory.
 - Cluster access to image registries and the model download endpoint.
-- A published application image built from [target-api/Containerfile](target-api/Containerfile). Set `TARGET_API_IMAGE` before deployment.
+- An application image built from [target-api/Containerfile](target-api/Containerfile), or the prebuilt `quay.io/alexonoliveira/target-api:ocp`. Set `TARGET_API_IMAGE` before deployment.
 - Helm 3 only when cleaning up a lab-owned installation made with the legacy MCP chart.
 
 Start with the [setup guide](docs/guide-setup.md), including image publication and operator checks. Do not apply the reference manifests directly over preexisting resources.

@@ -25,6 +25,62 @@ An administrator must install:
 
 Use the Red Hat catalog entries in OperatorHub and the installation instructions for your product versions. The deployment does not install or uninstall these Operators.
 
+From the CLI, the following subscriptions use the namespaces OperatorHub recommends. The lab was validated with RHBK 26.6, Red Hat build of OpenTelemetry 0.158, and COO 1.5 on OpenShift 4.22. Confirm the channels for your cluster with `oc get packagemanifest rhbk-operator -n openshift-marketplace -o jsonpath='{.status.channels[*].name}'` (same for `opentelemetry-product` and `cluster-observability-operator`):
+
+```bash
+oc apply -f - <<'YAML'
+apiVersion: v1
+kind: Namespace
+metadata: {name: keycloak}
+---
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+metadata: {name: keycloak, namespace: keycloak}
+spec: {targetNamespaces: [keycloak]}
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata: {name: rhbk-operator, namespace: keycloak}
+spec: {name: rhbk-operator, channel: stable-v26.6, source: redhat-operators, sourceNamespace: openshift-marketplace}
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: openshift-opentelemetry-operator}
+---
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+metadata: {name: openshift-opentelemetry-operator, namespace: openshift-opentelemetry-operator}
+spec: {}
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata: {name: opentelemetry-product, namespace: openshift-opentelemetry-operator}
+spec: {name: opentelemetry-product, channel: stable, source: redhat-operators, sourceNamespace: openshift-marketplace}
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: openshift-cluster-observability-operator}
+---
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+metadata: {name: openshift-cluster-observability-operator, namespace: openshift-cluster-observability-operator}
+spec: {}
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata: {name: cluster-observability-operator, namespace: openshift-cluster-observability-operator}
+spec: {name: cluster-observability-operator, channel: stable, source: redhat-operators, sourceNamespace: openshift-marketplace}
+YAML
+```
+
+Wait until each ClusterServiceVersion reports `Succeeded`:
+
+```bash
+for ns in keycloak openshift-opentelemetry-operator openshift-cluster-observability-operator; do
+  oc get csv -n "$ns" -o custom-columns=NAME:.metadata.name,PHASE:.status.phase
+done
+```
+
 Check the API prerequisites:
 
 ```bash
@@ -39,7 +95,9 @@ The manifests request a 5 Gi PVC and 4 Gi memory for CPU inference. Account for 
 
 ## 2. Build and publish the application image
 
-Choose a registry namespace you control. Set the following value to a real image reference, not the example:
+To use the prebuilt image, set `export TARGET_API_IMAGE=quay.io/alexonoliveira/target-api:ocp` and continue with section 3. The `ocp` tag is the OpenShift variant; the `k8s` tag in the same repository belongs to the Kind demo and does not fit this lab.
+
+To build your own, choose a registry namespace you control. Set the following value to a real image reference, not the example:
 
 ```bash
 export TARGET_API_IMAGE=quay.io/YOUR_ORGANIZATION/target-api:latest

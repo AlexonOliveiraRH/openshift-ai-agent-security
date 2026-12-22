@@ -187,9 +187,9 @@
     - name: Check Perses server is running
       kubernetes.core.k8s_info:
         kind: Pod
-        namespace: openshift-operators
         label_selectors:
           - "app.kubernetes.io/name=perses"
+          - "app.kubernetes.io/managed-by=perses-operator"
         field_selectors:
           - "status.phase=Running"
       register: perses_pod

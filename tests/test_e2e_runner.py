@@ -64,6 +64,31 @@ class RunnerTests(unittest.TestCase):
         self.assertIn('deploy.yml', calls)
         self.assertIn('-e @settings.yml', calls)
 
+    def test_perses_server_is_found_outside_openshift_operators(self):
+        # COO installed from OperatorHub with its recommended namespace runs
+        # Perses in openshift-cluster-observability-operator, not in
+        # openshift-operators. The stub only reports a Ready Perses pod for a
+        # cluster-wide query, as a real cluster with that layout would.
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            oc = temp / 'oc'
+            oc.write_text(
+                '#!/bin/bash\n'
+                'printf "%s\\n" "$*" >> "$CALLS"\n'
+                'if [[ "$*" == *"name=perses"* && "$*" != *"-A"* ]]; then exit 0; fi\n'
+                'if [[ "$*" == *"name=perses"* ]]; then echo True; fi\n')
+            for name in ('curl', 'python3'):
+                (temp / name).write_text('#!/bin/bash\nexit 1\n')
+            for path in temp.iterdir():
+                path.chmod(0o755)
+            env = dict(os.environ, PATH=f'{temp}:/usr/bin:/bin', CALLS=str(temp / 'calls'),
+                       CLUSTER_DOMAIN='apps.example.com')
+            result = subprocess.run(['/bin/bash', str(ROOT / 'scripts' / 'verify.sh')],
+                env=env, capture_output=True, text=True, timeout=10)
+        perses = [line for line in result.stdout.splitlines() if 'Perses server' in line]
+        self.assertEqual(len(perses), 1, result.stdout)
+        self.assertIn('[PASS]', perses[0])
+
     def test_realm_wrapper_uses_shared_role(self):
         result, calls = self.invoke('setup-realm.sh', '-e', '@settings.yml')
         self.assertEqual(result.returncode, 0, result.stderr)

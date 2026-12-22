@@ -1820,5 +1820,36 @@ class PublishedProceduresResolveTheirAddresses(unittest.TestCase):
                     "an empty lookup must stop, not export a broken URL")
 
 
+
+class PersesServerIsFoundWhereverCooRuns(unittest.TestCase):
+    """COO's recommended namespace is openshift-cluster-observability-operator;
+    a check pinned to openshift-operators finds nothing there. k8s_info with
+    wait: true also succeeds when no object matches, so a wait alone does not
+    prove a Perses pod exists."""
+
+    FILES = ("ansible/roles/monitoring/tasks/main.yml", "ansible/verify.yml")
+
+    def perses_tasks(self, path):
+        import yaml
+
+        with open(os.path.join(ROOT, path)) as handle:
+            data = yaml.safe_load(handle)
+        tasks = data if path.startswith("ansible/roles") else data[0]["tasks"]
+        return [t for t in tasks if "perses server" in t.get("name", "").lower()]
+
+    def test_no_perses_check_is_pinned_to_one_namespace(self):
+        for path in self.FILES:
+            tasks = self.perses_tasks(path)
+            self.assertTrue(tasks, path)
+            for task in tasks:
+                with self.subTest(path=path, task=task["name"]):
+                    self.assertNotIn("namespace", task["kubernetes.core.k8s_info"])
+
+    def test_deploy_wait_requires_at_least_one_ready_pod(self):
+        task = self.perses_tasks(self.FILES[0])[0]
+        self.assertIn("until", task)
+        self.assertIn("length", str(task["until"]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

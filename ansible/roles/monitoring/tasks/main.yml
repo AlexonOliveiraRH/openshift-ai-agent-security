@@ -104,17 +104,26 @@
       status: "True"
     wait_timeout: "{{ wait_timeout }}"
 
+# COO runs Perses in the namespace it was installed into (OperatorHub
+# recommends openshift-cluster-observability-operator), so search every
+# namespace. k8s_info with wait: true succeeds when nothing matches; retry
+# until at least one Perses pod reports Ready instead.
 - name: Wait for Perses server pod
   kubernetes.core.k8s_info:
     kind: Pod
-    namespace: openshift-operators
     label_selectors:
       - "app.kubernetes.io/name=perses"
-    wait: true
-    wait_condition:
-      type: Ready
-      status: "True"
-    wait_timeout: "{{ wait_timeout }}"
+      - "app.kubernetes.io/managed-by=perses-operator"
+  register: perses_pods
+  until: >-
+    (perses_pods.resources | default([])
+     | selectattr('status.conditions', 'defined')
+     | map(attribute='status.conditions') | flatten
+     | selectattr('type', 'equalto', 'Ready')
+     | selectattr('status', 'equalto', 'True')
+     | list | length) > 0
+  retries: "{{ ((wait_timeout | int) / 10) | round(0, 'ceil') | int }}"
+  delay: 10
 
 - name: Verify UIPlugin is available
   kubernetes.core.k8s_info:
